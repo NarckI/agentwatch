@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# agentwatch: live list of Claude Code / Codex subagents (model, effort, status),
+# plus a background watcher that opens it in a terminal when a subagent starts.
+set -euo pipefail
+NAME=agentwatch
+DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+PY="$DIR/agentwatch.py"
+RUN="${XDG_RUNTIME_DIR:-/tmp}/$NAME"
+PIDF="$RUN/watch.pid"
+LOGF="$RUN/watch.log"
+AUTO="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/$NAME.desktop"
+mkdir -p "$RUN"
+
+# The watcher's pid: from the pid file, or one started some other way.
+pid() {
+  if [[ -f $PIDF ]] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then cat "$PIDF"; return; fi
+  pgrep -u "$(id -u)" -f -- "$PY watch" | head -n1 | grep . || return 1
+}
+
+start() {
+  if p="$(pid)"; then echo "Watcher already running (pid $p)."; return; fi
+  setsid nohup python3 "$PY" watch "$@" >"$LOGF" 2>&1 < /dev/null &
+  local np=$!
+  echo "$np" >"$PIDF"
+  sleep 0.5
+  if kill -0 "$np" 2>/dev/null; then
+    echo "Watcher started (pid $np). A terminal opens when a subagent starts."
+  else
+    echo "Failed to start. Log ($LOGF):" >&2; tail -n 20 "$LOGF" >&2; rm -f "$PIDF"; exit 1
+  fi
+}
+
+stop() {
+  local p
+  if ! p="$(pid)"; then rm -f "$PIDF"; echo "Not running."; return; fi
+  if [[ "$(ps -o pgid= -p "$p" | tr -d ' ')" == "$p" ]]; then kill -- "-$p" 2>/dev/null || kill "$p"; else kill "$p"; fi
+  for _ in $(seq 25); do kill -0 "$p" 2>/dev/null || break; sleep 0.2; done
+  kill -0 "$p" 2>/dev/null && kill -9 "$p" 2>/dev/null
+  rm -f "$PIDF"; echo "Stopped."
+}
+
+status() {
+  if p="$(pid)"; then echo "Watcher running (pid $p)."; else echo "Watcher not running. Start it with: $NAME start"; fi
+  if [[ -f $AUTO ]]; then echo "Autostart at login: on"; else echo "Autostart at login: off ($NAME autostart on)"; fi
+}
+
+autostart() {
+  case "${1:-}" in
+    on)  mkdir -p "$(dirname "$AUTO")"
+         printf '[Desktop Entry]\nType=Application\nName=agentwatch\nComment=Open a terminal when an AI agent starts a subagent\nExec=%s start\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\n' "$DIR/$NAME" >"$AUTO"
+         echo "Autostart on ($AUTO)." ;;
+    off) rm -f "$AUTO"; echo "Autostart off." ;;
+    *)   [[ -f $AUTO ]] && echo "on" || echo "off" ;;
+  esac
+}
+
+cmd="${1:-view}"; shift || true
+case "$cmd" in
+  view)      exec python3 "$PY" view "$@" ;;
+  list|ls)   exec python3 "$PY" list "$@" ;;
+  start)     start "$@" ;;
+  stop)      stop ;;
+  restart)   stop; start "$@" ;;
+  status)    status ;;
+  log)       tail -n "${1:-30}" "$LOGF" 2>/dev/null || echo "No log yet." ;;
+  autostart) autostart "${1:-}" ;;
+  -h|--help|help) cat <<HELP
+Usage: $NAME [command]
+  (none) / view   live list of subagents in this terminal (q quits)
+  list            print the list once
+  start           start the watcher: opens a terminal with the list when a
+                  Claude Code or Codex subagent starts and no list is open
+  stop            stop the watcher
+  restart         stop, then start
+  status          is the watcher running, is autostart on
+  log [n]         last n lines of the watcher log (default 30)
+  autostart on|off  start the watcher at login (GNOME autostart)
+Options for view/list/start: --hours N (default 6); view/start: --linger S
+(the popup closes S seconds after the last subagent ends, default 30).
+Terminal: gnome-terminal if present; override with AGENTWATCH_TERMINAL="kitty -e".
+HELP
+  ;;
+  *) echo "Unknown command: $cmd (try: $NAME help)" >&2; exit 1 ;;
+esac

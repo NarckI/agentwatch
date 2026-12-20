@@ -1,0 +1,183 @@
+"""Tests for agentwatch: fake Claude Code and Codex logs in a temp folder."""
+import json
+import os
+import tempfile
+import time
+import unittest
+from datetime import datetime, timezone
+
+import agentwatch as aw
+
+
+def iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def write_lines(path, rows, mode="w"):
+    with open(path, mode) as f:
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.claude = os.path.join(self.tmp.name, "claude")
+        self.codex = os.path.join(self.tmp.name, "codex")
+        self.now = time.time()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def scanner(self):
+        return aw.Scanner(24, claude_dir=self.claude, codex_dir=self.codex)
+
+    def claude_agent(self, finished=None, model="claude-haiku-5-5", effort="low"):
+        d = os.path.join(self.claude, "projects", "-home-x", "sess1234abcd", "subagents")
+        os.makedirs(d, exist_ok=True)
+        log = os.path.join(d, "agent-abc.jsonl")
+        t = self.now - 30
+        write_lines(log, [
+            {"type": "attachment", "timestamp": iso(t - 600)},   # older time: must not be the start
+            {"type": "user", "timestamp": iso(t), "cwd": "/home/x/app",
+             "message": {"role": "user", "content": "Find the login handler"}},
+            {"type": "assistant", "timestamp": iso(t + 5), "effort": effort,
+             "message": {"id": "m1", "model": model,
+                         "usage": {"input_tokens": 10, "cache_read_input_tokens": 1000,
+                                   "output_tokens": 50},
+                         "content": [{"type": "tool_use", "name": "Grep",
+                                      "input": {"pattern": "login"}}]}},
+            # same message id again (split message): output counted once
+            {"type": "assistant", "timestamp": iso(t + 6), "effort": effort,
+             "message": {"id": "m1", "model": model,
+                         "usage": {"input_tokens": 10, "cache_read_input_tokens": 1000,
+                                   "output_tokens": 50},
+                         "content": [{"type": "text", "text": "Found it."}]}},
+        ])
+        meta = {"agentType": "Explore", "description": "Find login", "model": "haiku",
+                "spawnDepth": 1, "requestShape": "background"}
+        if finished is not None:
+            meta["finished"] = finished
+        with open(log[:-6] + ".meta.json", "w") as f:
+            json.dump(meta, f)
+        return log
+
+    def codex_agent(self, complete=False, parent=False):
+        day = datetime.fromtimestamp(self.now).strftime("%Y/%m/%d")
+        d = os.path.join(self.codex, "sessions", day)
+        os.makedirs(d, exist_ok=True)
+        t = self.now - 20
+        if parent:
+            write_lines(os.path.join(d, "rollout-parent.jsonl"), [
+                {"type": "session_meta", "timestamp": iso(t),
+                 "payload": {"id": "p1", "thread_source": "user", "cwd": "/x"}}])
+        log = os.path.join(d, "rollout-child.jsonl")
+        rows = [
+            {"type": "session_meta", "timestamp": iso(t), "payload": {
+                "id": "c1", "parent_thread_id": "p1", "timestamp": iso(t), "cwd": "/home/x/app",
+                "thread_source": "subagent", "agent_nickname": "Dalton",
+                "agent_path": "/root/hello_test",
+                "source": {"subagent": {"thread_spawn": {"parent_thread_id": "p1", "depth": 1,
+                                                         "agent_path": "/root/hello_test",
+                                                         "agent_nickname": "Dalton",
+                                                         "agent_role": None}}}}},
+            {"type": "event_msg", "timestamp": iso(t + 1), "payload": {"type": "task_started"}},
+            {"type": "turn_context", "timestamp": iso(t + 1),
+             "payload": {"model": "gpt-6.3-astra", "effort": "low"}},
+            {"type": "response_item", "timestamp": iso(t + 2),
+             "payload": {"type": "function_call", "name": "exec_command",
+                         "arguments": json.dumps({"cmd": "ls -la"})}},
+            {"type": "event_msg", "timestamp": iso(t + 3), "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": 13571, "output_tokens": 5},
+                "last_token_usage": {"input_tokens": 13571, "output_tokens": 5}}}},
+        ]
+        if complete:
+            rows.append({"type": "event_msg", "timestamp": iso(t + 4),
+                         "payload": {"type": "task_complete", "last_agent_message": "OK"}})
+        write_lines(log, rows)
+        return log
+
+
+class ClaudeTests(Base):
+    def test_running_agent(self):
+        self.claude_agent()
+        (a,) = self.scanner().scan(self.now)
+        self.assertEqual((a.tool, a.kind, a.status), ("claude", "Explore", "running"))
+        self.assertEqual((a.model, a.effort), ("claude-haiku-5-5", "low"))
+        self.assertEqual(a.out_tok, 50)            # dedup by message id
+        self.assertEqual(a.ctx_tok, 1010)
+        self.assertEqual(a.now, "Grep login")
+        self.assertEqual(a.last_text, "Found it.")
+        self.assertEqual(a.prompt, "Find the login handler")
+        self.assertTrue(a.background)
+        self.assertAlmostEqual(a.elapsed(self.now), 30, delta=1)   # not from the attachment
+
+    def test_finished(self):
+        self.claude_agent(finished=True)
+        (a,) = self.scanner().scan(self.now)
+        self.assertEqual(a.status, "done")
+        self.assertAlmostEqual(a.elapsed(self.now), 6, delta=1)
+
+    def test_stale(self):
+        self.claude_agent()
+        (a,) = self.scanner().scan(self.now + aw.STALE + 60)
+        self.assertEqual(a.status, "stale")
+
+    def test_incremental_and_partial_line(self):
+        log = self.claude_agent()
+        sc = self.scanner()
+        sc.scan(self.now)
+        with open(log, "a") as f:
+            f.write('{"type": "assistant", "timestamp": "%s", "message": {"id": "m2", '
+                    % iso(self.now))
+        (a,) = sc.scan(self.now)
+        self.assertEqual(a.out_tok, 50)            # partial line not read yet
+        with open(log, "a") as f:
+            f.write('"model": "claude-haiku-5-5", "usage": {"output_tokens": 7}, "content": []}}\n')
+        (a,) = sc.scan(self.now)
+        self.assertEqual(a.out_tok, 57)
+
+    def test_old_files_skipped(self):
+        log = self.claude_agent()
+        old = self.now - 48 * 3600
+        os.utime(log, (old, old))
+        self.assertEqual(self.scanner().scan(self.now), [])
+
+
+class CodexTests(Base):
+    def test_running_subagent_parent_ignored(self):
+        self.codex_agent(parent=True)
+        (a,) = self.scanner().scan(self.now)
+        self.assertEqual((a.tool, a.status, a.model, a.effort),
+                         ("codex", "running", "gpt-6.3-astra", "low"))
+        self.assertEqual(aw.task_label(a), "Dalton /root/hello_test")
+        self.assertEqual(a.now, "exec_command ls -la")
+        self.assertEqual((a.out_tok, a.ctx_tok), (5, 13571))
+        self.assertEqual(a.session, "p1")
+
+    def test_complete(self):
+        self.codex_agent(complete=True)
+        (a,) = self.scanner().scan(self.now)
+        self.assertEqual((a.status, a.last_text), ("done", "OK"))
+
+
+class FormatTests(unittest.TestCase):
+    def test_formats(self):
+        self.assertEqual(aw.fmt_tok(0), "-")
+        self.assertEqual(aw.fmt_tok(5200), "5.2k")
+        self.assertEqual(aw.fmt_tok(159000), "159k")
+        self.assertEqual(aw.fmt_dur(156), "2m36s")
+        self.assertEqual(aw.fmt_dur(3720), "1h02m")
+        self.assertEqual(aw.short_model("claude-opus-5-5"), "opus-5-5")
+        self.assertEqual(aw.short_model("gpt-6.3-astra"), "gpt-6.3-astra")
+
+    def test_terminal_override(self):
+        os.environ["AGENTWATCH_TERMINAL"] = "kitty -e"
+        try:
+            self.assertEqual(aw.terminal_cmd(["x"]), ["kitty", "-e", "x"])
+        finally:
+            del os.environ["AGENTWATCH_TERMINAL"]
+
+
+if __name__ == "__main__":
+    unittest.main()

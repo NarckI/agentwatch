@@ -1,0 +1,760 @@
+#!/usr/bin/env python3
+"""agentwatch: a live list of the subagents that Claude Code and Codex start.
+
+Shows, per subagent: which tool started it, its type/name, the model, the
+reasoning effort, whether it is still running, how long it has run, tokens,
+what it is doing right now, and its task.
+
+Data comes only from the logs both tools already write:
+  Claude Code: ~/.claude/projects/<project>/<session>/subagents/agent-*.jsonl
+               (+ agent-*.meta.json: agentType, description, model, finished)
+  Codex:       ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl whose first line
+               (session_meta) has thread_source "subagent"
+
+Commands (normally run through the `agentwatch` wrapper script):
+  view [--popup]   the live list (curses)
+  list             print the list once and exit
+  watch            run in the foreground, open a terminal with `view --popup`
+                   when a new subagent starts and no view is open
+"""
+import argparse
+import curses
+import glob
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import textwrap
+import time
+from datetime import datetime, timedelta
+
+HOME = os.path.expanduser("~")
+CLAUDE_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
+CODEX_DIR = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
+RUN = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "agentwatch")
+VIEWS = os.path.join(RUN, "views")
+
+STALE = 600          # running, but no log write for this long: "stale"
+NO_META_GRACE = 120  # Claude log without meta.json: running while written this recently
+POLL = 1.5           # seconds between scans
+CODEX_DAYS = 2       # Codex day folders to look in (today and yesterday)
+
+
+# ---------------------------------------------------------------- helpers
+
+def parse_ts(s):
+    """ISO time ('2026-12-20T03:16:05.078Z') to epoch seconds, or None."""
+    if not s or not isinstance(s, str):
+        return None
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def fmt_tok(n):
+    if not n:
+        return "-"
+    if n < 1000:
+        return str(n)
+    if n < 10_000:
+        return f"{n / 1000:.1f}k"
+    if n < 1_000_000:
+        return f"{n // 1000}k"
+    return f"{n / 1_000_000:.1f}M"
+
+
+def fmt_dur(s):
+    if s is None:
+        return "-"
+    s = max(0, int(s))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m{s % 60:02d}s"
+    return f"{s // 3600}h{s % 3600 // 60:02d}m"
+
+
+def short_model(m):
+    if not m:
+        return "?"
+    return m[len("claude-"):] if m.startswith("claude-") else m
+
+
+def tilde(p):
+    if p and (p == HOME or p.startswith(HOME + "/")):
+        return "~" + p[len(HOME):]
+    return p or ""
+
+
+def one_line(s, n=200):
+    s = " ".join(str(s).split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def text_of(content):
+    """Plain text from a Claude message content (str or list of blocks)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b.get("text", "") for b in content
+                         if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def tool_brief(name, args):
+    """'Grep login' style summary of a tool call."""
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            args = {}
+    if not isinstance(args, dict):
+        args = {}
+    for k in ("description", "cmd", "command", "pattern", "file_path", "path",
+              "url", "query", "task_name", "skill"):
+        v = args.get(k)
+        if isinstance(v, list):
+            v = " ".join(map(str, v))
+        if v:
+            return f"{name} {one_line(v, 80)}"
+    return name
+
+
+class Agent:
+    """What the list shows about one subagent."""
+
+    def __init__(self, tool, key):
+        self.tool = tool          # "claude" or "codex"
+        self.key = key            # log file path, unique
+        self.kind = ""            # Claude agentType / Codex role
+        self.name = ""            # Claude description / Codex nickname
+        self.task = ""            # Codex agent path; Claude: same as name
+        self.model = ""
+        self.effort = ""
+        self.start = None
+        self.last = None          # time of the newest log entry
+        self.out_tok = 0
+        self.ctx_tok = 0
+        self.cwd = ""
+        self.session = ""
+        self.now = ""             # latest tool call
+        self.prompt = ""
+        self.last_text = ""
+        self.depth = 1
+        self.background = False
+        self.finished = None      # True/False when the log says, else None
+        self.mtime = 0
+        self.status = "running"   # running | stale | done
+
+    def settle(self, now):
+        last = max(self.last or 0, self.mtime or 0)
+        if self.finished is True:
+            self.status = "done"
+        elif self.finished is False:
+            self.status = "stale" if now - last > STALE else "running"
+        else:
+            self.status = "running" if now - last < NO_META_GRACE else "done"
+
+    def elapsed(self, now):
+        if self.start is None:
+            return None
+        end = now if self.status == "running" else (self.last or now)
+        return end - self.start
+
+
+class Tail:
+    """Reads only the new, complete lines of a growing file."""
+
+    def __init__(self, path):
+        self.path = path
+        self.offset = 0
+
+    def new_lines(self):
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return [], 0
+        if st.st_size < self.offset:      # truncated / replaced: start over
+            self.offset = 0
+        if st.st_size == self.offset:
+            return [], st.st_mtime
+        with open(self.path, "rb") as f:
+            f.seek(self.offset)
+            data = f.read()
+        end = data.rfind(b"\n")          # a partial last line waits for the next call
+        out = []
+        if end >= 0:
+            for raw in data[: end + 1].splitlines():
+                try:
+                    out.append(json.loads(raw))
+                except ValueError:
+                    pass
+            self.offset += end + 1
+        return out, st.st_mtime
+
+
+# ---------------------------------------------------------------- Claude Code
+
+class ClaudeTracker:
+    def __init__(self, path):
+        self.tail = Tail(path)
+        self.meta_path = path[: -len(".jsonl")] + ".meta.json"
+        self.meta_mtime = None
+        self.seen_msgs = set()
+        self.a = Agent("claude", path)
+        self.a.session = os.path.basename(os.path.dirname(os.path.dirname(path)))
+
+    def update(self):
+        a = self.a
+        lines, mtime = self.tail.new_lines()
+        if mtime:
+            a.mtime = mtime
+        for d in lines:
+            ts = parse_ts(d.get("timestamp"))
+            if ts:
+                # attachments can carry older times: the run starts at the first user/assistant entry
+                if d.get("type") in ("user", "assistant"):
+                    a.start = a.start or ts
+                a.last = max(a.last or 0, ts)
+            a.cwd = a.cwd or d.get("cwd", "")
+            msg = d.get("message") or {}
+            if d.get("type") == "user" and not a.prompt:
+                a.prompt = text_of(msg.get("content"))
+            if d.get("type") != "assistant":
+                continue
+            a.model = msg.get("model") or a.model
+            if d.get("effort"):
+                a.effort = d["effort"]
+            u = msg.get("usage") or {}
+            mid = msg.get("id")
+            if u and mid not in self.seen_msgs:
+                self.seen_msgs.add(mid)
+                a.out_tok += u.get("output_tokens", 0) or 0
+            if u:
+                a.ctx_tok = sum(u.get(k, 0) or 0 for k in (
+                    "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+            for b in msg.get("content") or []:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "tool_use":
+                    a.now = tool_brief(b.get("name", "?"), b.get("input"))
+                elif b.get("type") == "text" and b.get("text", "").strip():
+                    a.last_text = b["text"]
+        self.read_meta()
+        return a
+
+    def read_meta(self):
+        a = self.a
+        try:
+            mt = os.stat(self.meta_path).st_mtime
+        except OSError:
+            return
+        if mt == self.meta_mtime:
+            return
+        try:
+            with open(self.meta_path) as f:
+                m = json.load(f)
+        except (OSError, ValueError):
+            return
+        self.meta_mtime = mt
+        a.kind = m.get("agentType") or a.kind
+        a.name = a.task = m.get("description") or a.name
+        a.model = a.model or m.get("model", "")
+        a.depth = m.get("spawnDepth") or 1
+        a.background = m.get("requestShape") == "background"
+        # written at launch without "finished"; it is added (true) at the end
+        a.finished = bool(m.get("finished", False))
+
+
+# ---------------------------------------------------------------- Codex
+
+class CodexTracker:
+    def __init__(self, path, meta):
+        self.tail = Tail(path)
+        self.a = a = Agent("codex", path)
+        spawn = ((meta.get("source") or {}).get("subagent") or {}).get("thread_spawn") or {} \
+            if isinstance(meta.get("source"), dict) else {}
+        a.kind = spawn.get("agent_role") or "subagent"
+        a.name = meta.get("agent_nickname") or spawn.get("agent_nickname") or ""
+        a.task = meta.get("agent_path") or spawn.get("agent_path") or ""
+        a.depth = spawn.get("depth") or 1
+        a.cwd = meta.get("cwd", "")
+        a.session = meta.get("parent_thread_id") or spawn.get("parent_thread_id") or ""
+        a.start = parse_ts(meta.get("timestamp"))
+        a.finished = False
+
+    def update(self):
+        a = self.a
+        lines, mtime = self.tail.new_lines()
+        if mtime:
+            a.mtime = mtime
+        for d in lines:
+            ts = parse_ts(d.get("timestamp"))
+            if ts:
+                a.last = ts
+            p = d.get("payload")
+            if not isinstance(p, dict):
+                continue
+            t, pt = d.get("type"), p.get("type")
+            if t == "turn_context":
+                a.model = p.get("model") or a.model
+                a.effort = p.get("effort") or p.get("reasoning_effort") or a.effort
+            elif t == "event_msg" and pt == "task_started":
+                a.finished = False
+            elif t == "event_msg" and pt in ("task_complete", "turn_aborted"):
+                a.finished = True
+                if p.get("last_agent_message"):
+                    a.last_text = p["last_agent_message"]
+                if pt == "turn_aborted":
+                    a.now = "aborted"
+            elif t == "event_msg" and pt == "token_count":
+                info = p.get("info") or {}
+                tot = info.get("total_token_usage") or {}
+                last = info.get("last_token_usage") or {}
+                a.out_tok = tot.get("output_tokens", a.out_tok) or a.out_tok
+                a.ctx_tok = last.get("input_tokens", a.ctx_tok) or a.ctx_tok
+            elif t == "response_item" and pt in ("function_call", "custom_tool_call"):
+                a.now = tool_brief(p.get("name", "?"), p.get("arguments") or p.get("input"))
+            elif t == "response_item" and pt == "message" and p.get("role") == "assistant":
+                txt = "\n".join(c.get("text", "") for c in p.get("content") or []
+                                if isinstance(c, dict))
+                if txt.strip():
+                    a.last_text = txt
+        return a
+
+
+def codex_meta(path):
+    """The session_meta payload of a rollout, or None if the line isn't complete yet."""
+    try:
+        with open(path, "rb") as f:
+            line = f.readline()
+    except OSError:
+        return None
+    if not line.endswith(b"\n"):
+        return None
+    try:
+        d = json.loads(line)
+    except ValueError:
+        return {}
+    return d.get("payload") or {} if d.get("type") == "session_meta" else {}
+
+
+# ---------------------------------------------------------------- scanning
+
+class Scanner:
+    def __init__(self, hours=24, claude_dir=CLAUDE_DIR, codex_dir=CODEX_DIR):
+        self.keep = hours * 3600
+        self.claude_dir = claude_dir
+        self.codex_dir = codex_dir
+        self.trackers = {}
+        self.codex_skip = set()
+
+    def scan(self, now=None):
+        now = now or time.time()
+        pattern = os.path.join(self.claude_dir, "projects", "*", "*", "subagents", "agent-*.jsonl")
+        for p in glob.glob(pattern):
+            if p not in self.trackers:
+                try:
+                    if now - os.stat(p).st_mtime > self.keep:
+                        continue
+                except OSError:
+                    continue
+                self.trackers[p] = ClaudeTracker(p)
+        for p in self.codex_files(now):
+            if p in self.trackers or p in self.codex_skip:
+                continue
+            try:
+                if now - os.stat(p).st_mtime > self.keep:
+                    self.codex_skip.add(p)
+                    continue
+            except OSError:
+                continue
+            meta = codex_meta(p)
+            if meta is None:
+                continue                       # first line still being written
+            if meta.get("thread_source") == "subagent":
+                self.trackers[p] = CodexTracker(p, meta)
+            else:
+                self.codex_skip.add(p)
+        agents = []
+        for p, tr in list(self.trackers.items()):
+            if not os.path.exists(p):
+                del self.trackers[p]
+                continue
+            a = tr.update()
+            a.settle(now)
+            if now - max(a.last or 0, a.mtime) <= self.keep:
+                agents.append(a)
+        order = {"running": 0, "stale": 1, "done": 2}
+        agents.sort(key=lambda a: (order[a.status], -(a.start or a.mtime)))
+        return agents
+
+    def codex_files(self, now):
+        out = []
+        for i in range(max(CODEX_DAYS, int(self.keep // 86400) + 1)):
+            day = datetime.fromtimestamp(now) - timedelta(days=i)
+            out += glob.glob(os.path.join(self.codex_dir, "sessions", day.strftime("%Y/%m/%d"),
+                                          "rollout-*.jsonl"))
+        return out
+
+
+# ---------------------------------------------------------------- list (plain text)
+
+COLS = [  # title, width
+    ("STATUS", 7), ("TOOL", 6), ("AGENT", 18), ("MODEL", 15), ("EFFORT", 6),
+    ("TIME", 7), ("OUT", 5), ("CTX", 5),
+]
+
+
+def row_cells(a, now):
+    return [a.status, a.tool, a.kind or "?", short_model(a.model), a.effort or "-",
+            fmt_dur(a.elapsed(now)), fmt_tok(a.out_tok), fmt_tok(a.ctx_tok)]
+
+
+def task_label(a):
+    if a.tool == "codex":
+        return " ".join(x for x in (a.name, a.task) if x)
+    return a.name or one_line(a.prompt, 80)
+
+
+def fit(s, w):
+    s = str(s)
+    return s[:w].ljust(w) if len(s) <= w else s[: max(0, w - 1)] + "…"
+
+
+def print_list(hours):
+    now = time.time()
+    agents = Scanner(hours).scan(now)
+    if not agents:
+        print(f"No subagents in the last {hours:g} h.")
+        return
+    width = shutil.get_terminal_size((120, 20)).columns
+    head = " ".join(fit(t, w) for t, w in COLS)
+    print(head + " TASK")
+    for a in agents:
+        line = " ".join(fit(c, w) for c, (_, w) in zip(row_cells(a, now), COLS))
+        rest = max(10, width - len(line) - 1)
+        print(line + " " + fit(task_label(a), rest).rstrip())
+
+
+# ---------------------------------------------------------------- live view
+
+class View:
+    def __init__(self, scr, hours, popup, linger):
+        self.scr = scr
+        self.scanner = Scanner(hours)
+        self.hours = hours
+        self.popup = popup
+        self.linger = linger
+        self.touched = False      # a key was pressed: popup stays open
+        self.idle_since = None
+        self.sel_key = None
+        self.hide_done = False
+        self.agents = []
+        self.last_scan = 0
+        self.colors()
+
+    def colors(self):
+        self.c = {k: 0 for k in ("run", "stale", "dim", "claude", "codex", "head", "sel")}
+        if not curses.has_colors():
+            self.c["dim"] = curses.A_DIM
+            self.c["sel"] = curses.A_REVERSE
+            return
+        curses.start_color()
+        try:
+            curses.use_default_colors()
+            bg = -1
+        except curses.error:
+            bg = curses.COLOR_BLACK
+        many = curses.COLORS >= 256
+        pairs = {
+            "run": curses.COLOR_GREEN, "stale": curses.COLOR_YELLOW,
+            "claude": 173 if many else curses.COLOR_YELLOW,
+            "codex": 74 if many else curses.COLOR_CYAN,
+            "head": curses.COLOR_CYAN, "dim": 244 if many else curses.COLOR_WHITE,
+        }
+        for i, (k, fg) in enumerate(pairs.items(), 1):
+            curses.init_pair(i, fg, bg)
+            self.c[k] = curses.color_pair(i)
+        self.c["run"] |= curses.A_BOLD
+        self.c["head"] |= curses.A_BOLD
+        if not many:
+            self.c["dim"] |= curses.A_DIM
+        self.c["sel"] = curses.A_REVERSE
+
+    def put(self, y, x, s, attr=0):
+        h, w = self.scr.getmaxyx()
+        if 0 <= y < h and x < w:
+            try:
+                self.scr.addnstr(y, x, s, w - x - (1 if y == h - 1 else 0), attr)
+            except curses.error:
+                pass
+
+    def visible(self):
+        if self.hide_done:
+            return [a for a in self.agents if a.status != "done"]
+        return self.agents
+
+    def run(self):
+        curses.curs_set(0)
+        self.scr.timeout(250)
+        while True:
+            now = time.time()
+            if now - self.last_scan >= POLL:
+                self.agents = self.scanner.scan(now)
+                self.last_scan = now
+                if self.popup and self.sel_key is None:
+                    run = [a for a in self.agents if a.status == "running"]
+                    if run:
+                        self.sel_key = run[0].key
+            if self.popup and not self.touched:
+                if any(a.status == "running" for a in self.agents):
+                    self.idle_since = None
+                elif self.idle_since is None:
+                    self.idle_since = now
+                elif now - self.idle_since >= self.linger:
+                    return
+            self.draw(now)
+            k = self.scr.getch()
+            if k in (-1, curses.KEY_RESIZE, curses.KEY_MOUSE):
+                continue                  # a new window sends a resize: not a key press
+            self.touched = True
+            vis = self.visible()
+            keys = [a.key for a in vis]
+            i = keys.index(self.sel_key) if self.sel_key in keys else -1
+            if k in (ord("q"), ord("Q"), 27):
+                return
+            elif k in (curses.KEY_DOWN, ord("j")) and vis:
+                self.sel_key = keys[min(len(keys) - 1, i + 1)]
+            elif k in (curses.KEY_UP, ord("k")) and vis:
+                self.sel_key = keys[max(0, i - 1)]
+            elif k == ord("h"):
+                self.hide_done = not self.hide_done
+            elif k == ord("r"):
+                self.last_scan = 0
+
+    def draw(self, now):
+        s = self.scr
+        s.erase()
+        h, w = s.getmaxyx()
+        nrun = sum(a.status == "running" for a in self.agents)
+        ndone = sum(a.status == "done" for a in self.agents)
+        self.put(0, 1, "AGENTWATCH", self.c["head"])
+        right = f"{nrun} running  {ndone} done  last {self.hours:g}h   {time.strftime('%H:%M:%S')}"
+        self.put(0, max(12, w - len(right) - 1), right, self.c["dim"])
+        vis = self.visible()
+        keys = [a.key for a in vis]
+        if self.sel_key not in keys:
+            self.sel_key = keys[0] if keys else None
+
+        # the table gets up to half the screen when a detail pane fits under it
+        detail_h = 9 if h >= 20 else 0
+        top = 2
+        list_h = max(1, h - top - 1 - 1 - (detail_h + 1 if detail_h else 0))
+        head = " ".join(fit(t, wd) for t, wd in COLS) + " TASK"
+        self.put(top, 1, head, self.c["dim"] | curses.A_UNDERLINE)
+        if not vis:
+            msg = "No subagents yet. They show up here when Claude Code or Codex starts one."
+            self.put(top + 2, 1, msg, self.c["dim"])
+        start = 0
+        if self.sel_key in keys:
+            si = keys.index(self.sel_key)
+            start = max(0, si - list_h + 1)
+        for row, a in enumerate(vis[start:start + list_h]):
+            y = top + 1 + row
+            selected = a.key == self.sel_key
+            cells = row_cells(a, now)
+            x = 1
+            for j, (c, (_, wd)) in enumerate(zip(cells, COLS)):
+                attr = 0
+                if j == 0:
+                    attr = self.c["run"] if a.status == "running" else \
+                        self.c["stale"] if a.status == "stale" else self.c["dim"]
+                elif j == 1:
+                    attr = self.c[a.tool]
+                elif a.status == "done":
+                    attr = self.c["dim"]
+                if selected:
+                    attr |= curses.A_REVERSE
+                self.put(y, x, fit(c, wd) + " ", attr)
+                x += wd + 1
+            tail = fit(task_label(a), max(0, w - x - 1))
+            self.put(y, x, tail, (self.c["dim"] if a.status == "done" else 0)
+                     | (curses.A_REVERSE if selected else 0))
+
+        if detail_h and self.sel_key in keys:
+            self.draw_detail(vis[keys.index(self.sel_key)], h - 1 - detail_h, detail_h, w, now)
+
+        if self.popup and not self.touched and self.idle_since:
+            left = int(self.linger - (now - self.idle_since)) + 1
+            foot = f"all done: closing in {left}s (press any key to keep it open)"
+        else:
+            foot = "q quit   up/down select   h hide done   r rescan"
+        self.put(h - 1, 1, foot, self.c["dim"])
+        s.refresh()
+
+    def draw_detail(self, a, y0, hgt, w, now):
+        self.put(y0, 0, "─" * w, self.c["dim"])
+        who = "Claude Code" if a.tool == "claude" else "Codex"
+        bits = [f"{who} subagent", f"depth {a.depth}"]
+        if a.background:
+            bits.append("background")
+        lines = [
+            ("agent", f"{a.kind or '?'}   ({', '.join(bits)})"),
+            ("model", f"{a.model or '?'}  ·  effort {a.effort or '-'}"),
+            ("where", f"{tilde(a.cwd)}  ·  session {a.session[:8]}"),
+            ("now", a.now or "-"),
+        ]
+        if a.tool == "codex":
+            lines.insert(1, ("name", task_label(a)))
+        else:
+            lines.insert(1, ("task", a.name or "-"))
+        y = y0 + 1
+        for label, val in lines:
+            self.put(y, 1, f"{label:>6}", self.c["dim"])
+            self.put(y, 9, one_line(val, w), 0)
+            y += 1
+        label, body = ("result", a.last_text) if a.status != "running" and a.last_text else \
+            ("prompt", a.prompt) if a.prompt else ("said", a.last_text)
+        room = y0 + hgt - y
+        if room > 0 and body:
+            wrapped = textwrap.wrap(" ".join(body.split()), max(10, w - 10))
+            self.put(y, 1, f"{label:>6}", self.c["dim"])
+            for i, ln in enumerate(wrapped[:room]):
+                if i == room - 1 and len(wrapped) > room:
+                    ln = ln[: max(0, len(ln) - 1)] + "…"
+                self.put(y + i, 9, ln, 0)
+
+
+def view(hours, popup, linger):
+    os.makedirs(VIEWS, exist_ok=True)
+    mark = os.path.join(VIEWS, str(os.getpid()))
+    open(mark, "w").close()
+    try:
+        curses.wrapper(lambda scr: View(scr, hours, popup, linger).run())
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            os.unlink(mark)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- watcher
+
+def view_open():
+    """True if some `view` is running (each leaves a file named after its pid)."""
+    try:
+        names = os.listdir(VIEWS)
+    except OSError:
+        return False
+    alive = False
+    for n in names:
+        try:
+            os.kill(int(n), 0)
+            alive = True
+        except (ValueError, ProcessLookupError):
+            try:
+                os.unlink(os.path.join(VIEWS, n))
+            except OSError:
+                pass
+        except PermissionError:
+            alive = True
+    return alive
+
+
+def terminal_cmd(inner):
+    """Command that opens a terminal window running `inner` (a list)."""
+    custom = os.environ.get("AGENTWATCH_TERMINAL")
+    if custom:                        # e.g. "kitty -e" or "gnome-terminal --"
+        return shlex.split(custom) + inner
+    if shutil.which("gnome-terminal"):
+        return ["gnome-terminal", "--title=agentwatch", "--geometry=124x26", "--"] + inner
+    for t, flag in (("kgx", "--"), ("konsole", "-e"), ("xfce4-terminal", "-x"),
+                    ("kitty", ""), ("alacritty", "-e"), ("foot", ""), ("xterm", "-e")):
+        if shutil.which(t):
+            return [t] + ([flag] if flag else []) + inner
+    if shutil.which("x-terminal-emulator"):
+        return ["x-terminal-emulator", "-e", shlex.join(inner)]
+    return None
+
+
+def open_terminal(hours, linger):
+    inner = [sys.executable, os.path.abspath(__file__), "view", "--popup",
+             "--hours", str(hours), "--linger", str(linger)]
+    cmd = terminal_cmd(inner)
+    if not cmd:
+        log("no terminal program found (set AGENTWATCH_TERMINAL)")
+        return False
+    try:
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except OSError as e:
+        log(f"could not open a terminal: {e}")
+        return False
+
+
+def log(msg):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+
+
+def watch(hours, linger):
+    sc = Scanner(hours)
+    seen = {a.key for a in sc.scan()}
+    log(f"watching ({len(seen)} subagents already known)")
+    last_open = 0
+    while True:
+        time.sleep(POLL)
+        try:
+            agents = sc.scan()
+        except Exception as e:  # keep watching whatever one log file does
+            log(f"scan failed: {e!r}")
+            continue
+        new = [a for a in agents if a.key not in seen]
+        for a in new:
+            seen.add(a.key)
+            log(f"new: {a.tool} {a.kind or '?'} {short_model(a.model)} {a.effort or '-'}"
+                f" {task_label(a)!r} ({a.status})")
+        if any(a.status == "running" for a in new) and not view_open() \
+                and time.time() - last_open > 10:
+            if open_terminal(hours, linger):
+                last_open = time.time()
+                log("opened a view")
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="agentwatch", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd")
+    for name in ("view", "list", "watch"):
+        p = sub.add_parser(name)
+        p.add_argument("--hours", type=float, default=6,
+                       help="show subagents active in the last N hours (default 6)")
+        if name in ("view", "watch"):
+            p.add_argument("--linger", type=int, default=30,
+                           help="popup closes N s after the last subagent ends (default 30)")
+        if name == "view":
+            p.add_argument("--popup", action="store_true",
+                           help="opened by the watcher: closes itself when all are done")
+    args = ap.parse_args(argv)
+    cmd = args.cmd or "view"
+    if cmd == "list":
+        print_list(args.hours)
+    elif cmd == "watch":
+        try:
+            watch(args.hours, args.linger)
+        except KeyboardInterrupt:
+            pass
+    else:
+        hours = getattr(args, "hours", 6)
+        view(hours, getattr(args, "popup", False), getattr(args, "linger", 30))
+
+
+if __name__ == "__main__":
+    main()
