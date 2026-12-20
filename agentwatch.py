@@ -12,7 +12,7 @@ Data comes only from the logs both tools already write:
                (session_meta) has thread_source "subagent"
 
 Commands (normally run through the `agentwatch` wrapper script):
-  view [--cards] [--popup]  the live list (curses)
+  view [--table|--cards|--compact] [--popup]  the live list (curses)
   list             print the list once and exit
   watch            run in the foreground, open a terminal with `view --popup`
                    when a new subagent starts and no view is open
@@ -528,7 +528,7 @@ def print_list(hours):
 
 # ---------------------------------------------------------------- settings
 
-LAYOUTS = ("table", "cards")
+LAYOUTS = ("table", "cards", "compact")
 # role -> (256-colour number, 8-colour fallback). -1 = the terminal's own colour.
 THEMES = {
     "default": {"run": (2, 2), "stale": (3, 3), "claude": (173, 3), "codex": (74, 6),
@@ -558,7 +558,7 @@ def load_settings(path=None):
     if isinstance(data, dict):
         if data.get("layout") in LAYOUTS:
             out["layout"] = data["layout"]
-        if data.get("theme") in THEMES:
+        if isinstance(data.get("theme"), str) and data["theme"] in THEMES:
             out["theme"] = data["theme"]
     return out
 
@@ -598,6 +598,7 @@ def setting_cmd(key, value, choices):
 # ---------------------------------------------------------------- live view
 
 CARD_HEIGHT = 10
+SHORT_CARD_HEIGHT = 8
 ICONS = {
     "claude": ("╲ │ ╱", "──✻──", "╱ │ ╲"),
     "codex":  (" ╱─╲ ", "│ ◇ │", " ╲─╱ "),
@@ -614,6 +615,10 @@ def card_grid(width):
     return cols, max(1, min(44, (width + 1) // cols - 1))
 
 
+def cell_width(ch):
+    return 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+
+
 def card_text(s, width, utf8, truncate=True):
     """Clip to terminal cells so a wide character can't overwrite the border."""
     if width <= 0:
@@ -623,7 +628,7 @@ def card_text(s, width, utf8, truncate=True):
         s = s.encode("ascii", "replace").decode("ascii")
     used = 0
     for i, ch in enumerate(s):
-        size = 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+        size = cell_width(ch)
         if used + size > width:
             if not truncate:
                 return s[:i]
@@ -633,7 +638,47 @@ def card_text(s, width, utf8, truncate=True):
     return s
 
 
-def card_lines(a, parent, now, width, utf8):
+def tool_glyph(tool, utf8):
+    if tool == "claude":
+        return "✻" if utf8 else "*"
+    return "◇" if utf8 else "o"
+
+
+def agent_title(a):
+    title = a.kind or a.tool
+    if a.tool == "codex" and a.name:
+        title = f"{a.name} ({title})"
+    return title
+
+
+def compact_line(a, now, width, utf8):
+    """One row of (column, text, colour) spans, in terminal cells."""
+    prefix = a.prefix if utf8 else a.prefix.translate(str.maketrans("│├└─", "|+`-"))
+    status = {"running": "run", "done": "dim", "stale": "stale"}[a.status]
+    task = a.task if a.tool == "codex" else task_label(a)
+    spans = []
+    x = 0
+
+    def add(text, color="", limit=None):
+        nonlocal x
+        space = width - x
+        value = card_text(text, min(space, limit) if limit else space, utf8)
+        if value:
+            spans.append((x, value, color or ("dim" if a.status == "done" else "")))
+            x += sum(map(cell_width, value))
+
+    add(prefix, "dim")
+    add(tool_glyph(a.tool, utf8) + " ", a.tool)
+    add(agent_title(a), "head", max(8, width // 5))
+    add(" " + short_model(a.model), limit=18)
+    add(f" {a.effort or '-'} ")
+    add(a.status, status)
+    add(f" {fmt_dur(a.elapsed(now))} {fmt_tok(a.out_tok)}/{fmt_tok(a.ctx_tok)} ")
+    add(a.now or task or "-")
+    return spans
+
+
+def card_lines(a, parent, now, width, utf8, short=False):
     """Interior text as (row, column, text, colour) relative to the box."""
     icon = (ICONS if utf8 else ASCII_ICONS)[a.tool]
     lines = []
@@ -643,22 +688,31 @@ def card_lines(a, parent, now, width, utf8):
         if value:
             lines.append((y, x, value, color))
 
-    for y, glyph in enumerate(icon, 1):
-        lines.append((y, 2, glyph[:max(0, width - 3)], a.tool))
-    title = a.kind or a.tool
-    if a.tool == "codex" and a.name:
-        title = f"{a.name} ({title})"
-    add(1, 8, title, "head")
-    add(2, 8, f"{short_model(a.model)}  {a.effort or '-'}")
-    add(3, 8, f"{a.status}  {fmt_dur(a.elapsed(now))}",
-        {"running": "run", "done": "dim", "stale": "stale"}[a.status])
-    add(4, 8, f"out {fmt_tok(a.out_tok)}  ctx {fmt_tok(a.ctx_tok)}")
+    status = f"{a.status}  {fmt_dur(a.elapsed(now))}"
+    color = {"running": "run", "done": "dim", "stale": "stale"}[a.status]
+    out, ctx = fmt_tok(a.out_tok), fmt_tok(a.ctx_tok)
+    if short:
+        add(1, 2, tool_glyph(a.tool, utf8), a.tool)
+        add(1, 4, agent_title(a), "head")
+        add(2, 2, f"{short_model(a.model)}  {a.effort or '-'}")
+        add(3, 2, f"{status}  {out}/{ctx}", color)
+    else:
+        for y, glyph in enumerate(icon, 1):
+            lines.append((y, 2, glyph[:max(0, width - 3)], a.tool))
+        add(1, 8, agent_title(a), "head")
+        add(2, 8, f"{short_model(a.model)}  {a.effort or '-'}")
+        add(3, 8, status, color)
+        add(4, 8, f"out {out}  ctx {ctx}")
+    offset = 1 if short else 0
     if parent:
         arrow = "↳" if utf8 else "->"
-        add(5, 2, f"{arrow} child of {parent.name or parent.kind or parent.task}", "dim")
-    add(6, 2, f"now  {a.now or '-'}")
+        add(5 - offset, 2, f"{arrow} child of {parent.name or parent.kind or parent.task}", "dim")
+    add(6 - offset, 2, f"now  {a.now or '-'}")
     task = (a.task if a.tool == "codex" else task_label(a)) or "-"
     task = " ".join(task.split())
+    if short:
+        add(6, 2, "task " + task)
+        return lines
     first = card_text(task, width - 9, utf8, truncate=False)
     if len(first) < len(task) and task[len(first)] != " ":
         first = first.rpartition(" ")[0] or first
@@ -671,7 +725,7 @@ class View:
     def __init__(self, scr, hours, popup, linger, layout=None):
         self.scr = scr
         cfg = load_settings()
-        self.cards = (layout or cfg["layout"]) == "cards"
+        self.layout = layout or cfg["layout"]
         self.theme = cfg["theme"]
         self.utf8 = locale.nl_langinfo(locale.CODESET).lower().replace("-", "") == "utf8"
         self.scanner = Scanner(hours)
@@ -767,8 +821,8 @@ class View:
             elif k in (curses.KEY_UP, ord("k")) and vis:
                 self.sel_key = keys[max(0, i - 1)]
             elif k == ord("v"):
-                self.cards = not self.cards
-                self.save({"layout": "cards" if self.cards else "table"})
+                self.layout = LAYOUTS[(LAYOUTS.index(self.layout) + 1) % len(LAYOUTS)]
+                self.save({"layout": self.layout})
             elif k == ord("t"):
                 self.theme = next_theme(self.theme)
                 self.colors()
@@ -792,7 +846,14 @@ class View:
         if self.sel_key not in keys:
             self.sel_key = keys[0] if keys else None
 
-        if self.cards:
+        if self.layout == "compact":
+            rows = max(0, h - 2)
+            start = max(0, keys.index(self.sel_key) - rows + 1) if vis else 0
+            for y, a in enumerate(vis[start:start + rows], 1):
+                selected = self.c["sel"] if a.key == self.sel_key else 0
+                for x, text, role in compact_line(a, now, w, self.utf8):
+                    self.put(y, x, text, self.c.get(role, 0) | selected)
+        elif self.layout == "cards":
             self.draw_cards(vis, keys.index(self.sel_key) if vis else 0, h, w, now)
         else:
             self.draw_table(vis, keys, h, w, now)
@@ -804,37 +865,39 @@ class View:
             left = int(self.linger - (now - self.idle_since)) + 1
             foot = f"all done: closing in {left}s (any key keeps open)"
         else:
-            foot = (f"q quit  v table/cards  t theme ({self.theme})  up/down select"
+            foot = (f"q quit  v layout  t theme ({self.theme})  up/down select"
                     "  h hide done  r rescan")
         self.put(h - 1, 1, foot, self.c["dim"])
         s.refresh()
 
     def draw_cards(self, vis, selected, h, w, now):
         cols, width = card_grid(w)
-        rows = max(1, (h - 3) // CARD_HEIGHT)
+        height = SHORT_CARD_HEIGHT if h < 20 else CARD_HEIGHT
+        top = 1 if h < 20 else 2
+        rows = max(1, (h - top - 1) // height)
         first = max(0, selected // cols - rows + 1) * cols
         left = (w - cols * (width + 1) + 1) // 2
         parents = {a.key: a for a in self.agents}
         for i, a in enumerate(vis[first:first + rows * cols]):
             row, col = divmod(i, cols)
-            y, x = 2 + row * CARD_HEIGHT, left + col * (width + 1)
-            self.draw_card(a, parents.get(a.parent), now, y, x, width, h - 1)
+            y, x = top + row * height, left + col * (width + 1)
+            self.draw_card(a, parents.get(a.parent), now, y, x, width, height, h - 1)
 
-    def draw_card(self, a, parent, now, top, left, width, bottom):
+    def draw_card(self, a, parent, now, top, left, width, height, bottom):
         if width < 4:
             return
         tl, tr, bl, br, hor, vert = "┌┐└┘─│" if self.utf8 else "++++-|"
         edge = self.c["head"] if a.key == self.sel_key else self.c["dim"]
         bar = hor * (width - 2)
-        for y in range(min(CARD_HEIGHT, bottom - top)):
+        for y in range(min(height, bottom - top)):
             if y == 0:
                 self.put(top, left, tl + bar + tr, edge)
-            elif y == CARD_HEIGHT - 1:
+            elif y == height - 1:
                 self.put(top + y, left, bl + bar + br, edge)
             else:
                 self.put(top + y, left, vert, edge)
                 self.put(top + y, left + width - 1, vert, edge)
-        for y, x, text, color in card_lines(a, parent, now, width, self.utf8):
+        for y, x, text, color in card_lines(a, parent, now, width, self.utf8, height == SHORT_CARD_HEIGHT):
             if top + y < bottom:
                 self.put(top + y, left + x, text, self.c.get(color, 0))
 
@@ -956,7 +1019,8 @@ def terminal_cmd(inner):
     if custom:                        # e.g. "kitty -e" or "gnome-terminal --"
         return shlex.split(custom) + inner
     if shutil.which("gnome-terminal"):
-        return ["gnome-terminal", "--title=agentwatch", "--geometry=124x26", "--"] + inner
+        geometry = "100x12" if load_settings()["layout"] == "compact" else "124x26"
+        return ["gnome-terminal", "--title=agentwatch", f"--geometry={geometry}", "--"] + inner
     for t, flag in (("kgx", "--"), ("konsole", "-e"), ("xfce4-terminal", "-x"),
                     ("kitty", ""), ("alacritty", "-e"), ("foot", ""), ("xterm", "-e")):
         if shutil.which(t):
@@ -1024,10 +1088,9 @@ def main(argv=None):
                        help="show subagents active in the last N hours (default 6)")
         if name == "view":
             g = p.add_mutually_exclusive_group()
-            g.add_argument("--cards", dest="layout", action="store_const", const="cards",
-                           help="cards this time, without changing the saved layout")
-            g.add_argument("--table", dest="layout", action="store_const", const="table",
-                           help="table this time, without changing the saved layout")
+            for layout in LAYOUTS:
+                g.add_argument("--" + layout, dest="layout", action="store_const", const=layout,
+                               help=f"{layout} this time, without changing the saved layout")
         if name in ("view", "watch"):
             p.add_argument("--linger", type=int, default=30,
                            help="popup closes N s after the last subagent ends (default 30)")
@@ -1035,8 +1098,9 @@ def main(argv=None):
             p.add_argument("--popup", action="store_true",
                            help="opened by the watcher: closes itself when all are done")
     argv = sys.argv[1:] if argv is None else argv
-    args = ap.parse_args(["view", *argv] if not argv or argv[0] in ("--cards", "--table")
-                         else argv)
+    if not argv or argv[0] in ["--" + name for name in LAYOUTS]:
+        argv = ["view", *argv]
+    args = ap.parse_args(argv)
     cmd = args.cmd
     if cmd == "layout":
         sys.exit(setting_cmd("layout", args.value, LAYOUTS))

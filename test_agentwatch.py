@@ -4,6 +4,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 
 import agentwatch as aw
@@ -243,6 +244,14 @@ class CardTests(unittest.TestCase):
             self.assertIn(value, body)
         self.assertEqual(sum(color == "codex" for _, _, _, color in lines), 3)
 
+    def test_short_card(self):
+        a = aw.Agent("claude", "child")
+        a.name = "Review code"
+        lines = aw.card_lines(a, a, 0, 38, True, short=True)
+        self.assertEqual([t for _, _, t, role in lines if role == "claude"], ["✻"])
+        self.assertLess(max(y for y, *_ in lines), aw.SHORT_CARD_HEIGHT - 1)
+        self.assertIn("task Review code", [text for _, _, text, _ in lines])
+
     def test_ascii_and_wrapping(self):
         a = aw.Agent("claude", "child")
         a.name = "café " * 50
@@ -265,6 +274,56 @@ class CardTests(unittest.TestCase):
     def test_clip_by_cell_width(self):
         self.assertEqual(aw.card_text("你好世界", 5, True), "你好…")
         self.assertEqual(aw.card_text("abcde", 4, True), "abc…")
+
+
+class CompactTests(unittest.TestCase):
+    def setUp(self):
+        self.a = aw.Agent("codex", "child")
+        self.a.prefix = "│  └─ "
+        self.a.name, self.a.kind, self.a.task = "Sky", "worker", "/root/test"
+        self.a.model, self.a.effort, self.a.start = "gpt-6", "high", 100
+        self.a.out_tok, self.a.ctx_tok = 1500, 900
+
+    def line(self, width=100, utf8=True):
+        spans = aw.compact_line(self.a, 112, width, utf8)
+        return "".join(text for _, text, _ in spans)
+
+    def test_tree_and_fields(self):
+        self.assertEqual(self.line(), "│  └─ ◇ Sky (worker) gpt-6 high running 12s 1.5k/900 /root/test")
+        self.a.now = "Read files"
+        self.assertTrue(self.line().endswith(" Read files"))
+
+    def test_truncation(self):
+        self.a.now = "Read\n" + "界" * 100
+        line = self.line(70)
+        self.assertTrue(line.isprintable() and line.endswith("…"))
+        self.assertLessEqual(len(line) + line.count("界"), 70)
+        self.assertEqual(self.line(0), "")
+        self.assertEqual(len(self.line(12)), 12)
+
+    def test_ascii_tree_and_glyphs(self):
+        self.a.now = "café " * 50
+        line = self.line(80, False)
+        self.assertTrue(line.startswith("|  `- o Sky"))
+        self.assertTrue(line.isascii() and line.endswith("."))
+        self.a = aw.Agent("claude", "root")
+        self.a.kind = "Explore"
+        self.assertTrue(self.line().startswith("✻ Explore"))
+        self.assertTrue(self.line(80, False).startswith("* Explore"))
+
+    def test_scroll_to_eleventh_agent(self):
+        screen = mock.Mock()
+        screen.getmaxyx.return_value = (12, 100)
+        with mock.patch.object(aw.curses, "has_colors", return_value=False):
+            view = aw.View(screen, 6, False, 30, "compact")
+        view.agents = [aw.Agent("codex", str(i)) for i in range(11)]
+        for i, agent in enumerate(view.agents):
+            agent.name = f"agent{i}"
+        view.sel_key = view.agents[-1].key
+        view.draw(112)
+        rows = [(y, text) for (y, x, text, *_), _ in screen.addnstr.call_args_list
+                if text.startswith("agent")]
+        self.assertEqual(rows, [(i, f"agent{i} (codex)") for i in range(1, 11)])
 
 
 class FormatTests(unittest.TestCase):
@@ -310,6 +369,34 @@ class SettingsTests(unittest.TestCase):
         with open(self.path, "w") as f:
             json.dump({"layout": "grid", "theme": "nope"}, f)
         self.assertEqual(aw.load_settings(self.path), aw.DEFAULTS)
+
+    @mock.patch.object(aw.curses, "curs_set")
+    @mock.patch.object(aw.curses, "has_colors", return_value=False)
+    def test_v_cycles_and_saves(self, colors, cursor):
+        with mock.patch.object(aw, "CONFIG", self.path):
+            for expected in ("cards", "compact", "table"):
+                screen = mock.Mock()
+                screen.getch.side_effect = [ord("v"), ord("q")]
+                view = aw.View(screen, 6, False, 30)
+                view.scanner.scan = mock.Mock(return_value=[])
+                view.draw = mock.Mock()
+                view.run()
+                self.assertEqual(aw.load_settings()["layout"], expected)
+
+    def test_compact_override(self):
+        with mock.patch.object(aw, "CONFIG", self.path), mock.patch.object(aw, "view") as view:
+            aw.save_settings({"layout": "cards"})
+            for args in (["--compact"], ["view", "--compact"]):
+                aw.main(args)
+                self.assertEqual(view.call_args.args[-1], "compact")
+                self.assertEqual(aw.load_settings()["layout"], "cards")
+
+    def test_popup_geometry(self):
+        with mock.patch.object(aw, "CONFIG", self.path), mock.patch.dict(os.environ, AGENTWATCH_TERMINAL=""), \
+                mock.patch.object(aw.shutil, "which", return_value="gnome-terminal"):
+            for layout, size in (("table", "124x26"), ("cards", "124x26"), ("compact", "100x12")):
+                aw.save_settings({"layout": layout})
+                self.assertIn("--geometry=" + size, aw.terminal_cmd(["x"]))
 
     def test_next_theme_cycles(self):
         names = list(aw.THEMES)

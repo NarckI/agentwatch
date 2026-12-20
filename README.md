@@ -4,13 +4,21 @@ A live terminal list of the subagents that Claude Code and Codex start: which to
 
 ```
 agentwatch                 # live list in this terminal (q quits, up/down select, h hide done,
-                           #   v table/cards, t next theme; v and t are saved)
-agentwatch layout cards    # or table; saved in ~/.config/agentwatch/config.json, popups use it too
+                           #   v cycles table → cards → compact, t changes theme, both save)
+agentwatch layout compact  # save the layout in ~/.config/agentwatch/config.json
 agentwatch theme ocean     # default, ocean, forest, sunset, mono, contrast
-agentwatch --table         # this time only, without changing the saved layout
+agentwatch --compact       # one run only, also --table or --cards
 agentwatch list            # print once
 agentwatch start | stop | restart | status | log
 agentwatch autostart on    # run the watcher at login (GNOME autostart)
 ```
+
+Compact shows one agent per line. Tree guides show nesting, and ✻ marks Claude while ◇ marks Codex
+(`*` and `o` without UTF-8). Each row shows the agent, model, effort, status, elapsed time,
+output/context tokens and the current tool call or task. Long text is clipped to fit.
+
+With compact saved, new GNOME Terminal popups open at 100×12, enough for ten agents
+between the header and footer. Table and cards use 124×26. Below 20 terminal rows,
+cards use a single glyph and one line of task text.
 
 Reads only local logs (`~/.claude/projects/*/*/subagents/`, `~/.codex/sessions/`). Python 3 stdlib, no dependencies. Tests: `python3 -m unittest`.

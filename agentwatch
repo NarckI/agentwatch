@@ -56,7 +56,7 @@ autostart() {
 
 cmd="${1:-view}"; shift || true
 case "$cmd" in
-  --cards|--table) exec python3 "$PY" view "$cmd" "$@" ;;
+  --table|--cards|--compact) exec python3 "$PY" view "$cmd" "$@" ;;
   layout|theme) exec python3 "$PY" "$cmd" "$@" ;;
   view)      exec python3 "$PY" view "$@" ;;
   list|ls)   exec python3 "$PY" list "$@" ;;
@@ -69,8 +69,8 @@ case "$cmd" in
   -h|--help|help) cat <<HELP
 Usage: $NAME [command] [options]
   (none) / view   live list of subagents in this terminal (q quits)
-  --cards/--table this time only, without changing the saved layout
-  layout [cards|table]  show or set the saved layout (v in the view also saves it)
+  --table|--cards|--compact this time only, without changing the saved layout
+  layout [table|cards|compact]  show or set the saved layout (v in the view also saves it)
   theme [name]    show or set the colour theme (t in the view cycles and saves it)
   list            print the list once
   start           start the watcher: opens a terminal with the list when a
