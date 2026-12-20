@@ -221,6 +221,52 @@ class TreeTests(Base):
         self.assertEqual(rows, ["/root/a", "└─ /root/a/b"])
 
 
+class CardTests(unittest.TestCase):
+    def test_grid(self):
+        for w, cols in [(1, 1), (38, 1), (76, 1), (77, 2), (80, 2), (124, 3), (160, 4)]:
+            count, width = aw.card_grid(w)
+            self.assertEqual(count, cols)
+            self.assertLessEqual(count * width + count - 1, w)
+            self.assertTrue(min(w, 38) <= width <= 44)
+
+    def test_nested_codex_card(self):
+        parent = aw.Agent("codex", "parent")
+        parent.name = "Pilot"
+        a = aw.Agent("codex", "child")
+        a.name, a.kind, a.task = "Sky", "worker", "/root/cards"
+        a.model, a.effort, a.start = "gpt-6", "high", 100
+        a.out_tok, a.ctx_tok, a.now = 1500, 900, "Read files"
+        lines = aw.card_lines(a, parent, 112, 38, True)
+        body = "\n".join(text for _, _, text, _ in lines)
+        for value in ("Sky", "worker", "gpt-6", "high", "running", "12s", "1.5k",
+                      "900", "↳ child of Pilot", "Read files", "/root/cards"):
+            self.assertIn(value, body)
+        self.assertEqual(sum(color == "codex" for _, _, _, color in lines), 3)
+
+    def test_ascii_and_wrapping(self):
+        a = aw.Agent("claude", "child")
+        a.name = "café " * 50
+        a.now = "Read\n" + "x" * 90
+        lines = aw.card_lines(a, a, 0, 40, False)
+        for y, x, text, _ in lines:
+            self.assertTrue(text.isascii() and text.isprintable())
+            self.assertLessEqual(x + len(text), 39)
+            self.assertLess(y, aw.CARD_HEIGHT - 1)
+        self.assertTrue(any(y == 8 and "caf?" in text for y, _, text, _ in lines))
+
+    def test_wide_task_wraps_without_skipping(self):
+        a = aw.Agent("claude", "wide")
+        a.name = "abc你好世界def"
+        a.now = "Read very long path"
+        lines = {y: text for y, _, text, _ in aw.card_lines(a, None, 0, 17, True)}
+        self.assertEqual(lines[7] + lines[8], "task " + a.name)
+        self.assertTrue(lines[6].endswith("…"))
+
+    def test_clip_by_cell_width(self):
+        self.assertEqual(aw.card_text("你好世界", 5, True), "你好…")
+        self.assertEqual(aw.card_text("abcde", 4, True), "abc…")
+
+
 class FormatTests(unittest.TestCase):
     def test_formats(self):
         self.assertEqual(aw.fmt_tok(0), "-")

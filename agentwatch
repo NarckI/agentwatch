@@ -56,6 +56,7 @@ autostart() {
 
 cmd="${1:-view}"; shift || true
 case "$cmd" in
+  --cards)   exec python3 "$PY" view --cards "$@" ;;
   view)      exec python3 "$PY" view "$@" ;;
   list|ls)   exec python3 "$PY" list "$@" ;;
   start)     start "$@" ;;
@@ -65,8 +66,9 @@ case "$cmd" in
   log)       tail -n "${1:-30}" "$LOGF" 2>/dev/null || echo "No log yet." ;;
   autostart) autostart "${1:-}" ;;
   -h|--help|help) cat <<HELP
-Usage: $NAME [command]
+Usage: $NAME [command] [options]
   (none) / view   live list of subagents in this terminal (q quits)
+  --cards         start with cards (v toggles table/cards in the live view)
   list            print the list once
   start           start the watcher: opens a terminal with the list when a
                   Claude Code or Codex subagent starts and no list is open
@@ -75,6 +77,7 @@ Usage: $NAME [command]
   status          is the watcher running, is autostart on
   log [n]         last n lines of the watcher log (default 30)
   autostart on|off  start the watcher at login (GNOME autostart)
+Use view --cards for this terminal or start/restart --cards for popups.
 Options for view/list/start: --hours N (default 6); view/start: --linger S
 (the popup closes S seconds after the last subagent ends, default 30).
 Terminal: gnome-terminal if present; override with AGENTWATCH_TERMINAL="kitty -e".

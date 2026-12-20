@@ -12,7 +12,7 @@ Data comes only from the logs both tools already write:
                (session_meta) has thread_source "subagent"
 
 Commands (normally run through the `agentwatch` wrapper script):
-  view [--popup]   the live list (curses)
+  view [--cards] [--popup]  the live list (curses)
   list             print the list once and exit
   watch            run in the foreground, open a terminal with `view --popup`
                    when a new subagent starts and no view is open
@@ -21,6 +21,7 @@ import argparse
 import curses
 import glob
 import json
+import locale
 import os
 import shlex
 import shutil
@@ -28,6 +29,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import unicodedata
 from datetime import datetime, timedelta
 
 HOME = os.path.expanduser("~")
@@ -524,9 +526,81 @@ def print_list(hours):
 
 # ---------------------------------------------------------------- live view
 
+CARD_HEIGHT = 10
+ICONS = {
+    "claude": ("╲ │ ╱", "──✻──", "╱ │ ╲"),
+    "codex":  (" ╱─╲ ", "│ ◇ │", " ╲─╱ "),
+}
+ASCII_ICONS = {
+    "claude": ("\\ | /", "--*--", "/ | \\"),
+    "codex":  (" /-\\ ", "| o |", " \\-/ "),
+}
+
+
+def card_grid(width):
+    """Column count and box width, with one space between boxes."""
+    cols = max(1, (width + 1) // 39)
+    return cols, max(1, min(44, (width + 1) // cols - 1))
+
+
+def card_text(s, width, utf8, truncate=True):
+    """Clip to terminal cells so a wide character can't overwrite the border."""
+    if width <= 0:
+        return ""
+    s = "".join(ch if ch.isprintable() else " " for ch in s)
+    if not utf8:
+        s = s.encode("ascii", "replace").decode("ascii")
+    used = 0
+    for i, ch in enumerate(s):
+        size = 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+        if used + size > width:
+            if not truncate:
+                return s[:i]
+            end = i - 1 if used == width else i
+            return s[:end] + ("…" if utf8 else ".")
+        used += size
+    return s
+
+
+def card_lines(a, parent, now, width, utf8):
+    """Interior text as (row, column, text, colour) relative to the box."""
+    icon = (ICONS if utf8 else ASCII_ICONS)[a.tool]
+    lines = []
+
+    def add(y, x, text, color=""):
+        value = card_text(text, width - x - 2, utf8)
+        if value:
+            lines.append((y, x, value, color))
+
+    for y, glyph in enumerate(icon, 1):
+        lines.append((y, 2, glyph[:max(0, width - 3)], a.tool))
+    title = a.kind or a.tool
+    if a.tool == "codex" and a.name:
+        title = f"{a.name} ({title})"
+    add(1, 8, title, "head")
+    add(2, 8, f"{short_model(a.model)}  {a.effort or '-'}")
+    add(3, 8, f"{a.status}  {fmt_dur(a.elapsed(now))}",
+        {"running": "run", "done": "dim", "stale": "stale"}[a.status])
+    add(4, 8, f"out {fmt_tok(a.out_tok)}  ctx {fmt_tok(a.ctx_tok)}")
+    if parent:
+        arrow = "↳" if utf8 else "->"
+        add(5, 2, f"{arrow} child of {parent.name or parent.kind or parent.task}", "dim")
+    add(6, 2, f"now  {a.now or '-'}")
+    task = (a.task if a.tool == "codex" else task_label(a)) or "-"
+    task = " ".join(task.split())
+    first = card_text(task, width - 9, utf8, truncate=False)
+    if len(first) < len(task) and task[len(first)] != " ":
+        first = first.rpartition(" ")[0] or first
+    add(7, 2, "task " + first)
+    add(8, 7, task[len(first):].lstrip())
+    return lines
+
+
 class View:
-    def __init__(self, scr, hours, popup, linger):
+    def __init__(self, scr, hours, popup, linger, cards=False):
         self.scr = scr
+        self.cards = cards
+        self.utf8 = locale.nl_langinfo(locale.CODESET).lower().replace("-", "") == "utf8"
         self.scanner = Scanner(hours)
         self.hours = hours
         self.popup = popup
@@ -571,6 +645,8 @@ class View:
         h, w = self.scr.getmaxyx()
         if 0 <= y < h and x < w:
             try:
+                if not self.utf8:
+                    s = s.encode("ascii", "replace").decode("ascii")
                 self.scr.addnstr(y, x, s, w - x - (1 if y == h - 1 else 0), attr)
             except curses.error:
                 pass
@@ -613,6 +689,8 @@ class View:
                 self.sel_key = keys[min(len(keys) - 1, i + 1)]
             elif k in (curses.KEY_UP, ord("k")) and vis:
                 self.sel_key = keys[max(0, i - 1)]
+            elif k == ord("v"):
+                self.cards = not self.cards
             elif k == ord("h"):
                 self.hide_done = not self.hide_done
             elif k == ord("r"):
@@ -632,15 +710,58 @@ class View:
         if self.sel_key not in keys:
             self.sel_key = keys[0] if keys else None
 
+        if self.cards:
+            self.draw_cards(vis, keys.index(self.sel_key) if vis else 0, h, w, now)
+        else:
+            self.draw_table(vis, keys, h, w, now)
+        if not vis:
+            msg = "No subagents yet. They show up here when Claude Code or Codex starts one."
+            self.put(4, 1, msg, self.c["dim"])
+
+        if self.popup and not self.touched and self.idle_since:
+            left = int(self.linger - (now - self.idle_since)) + 1
+            foot = f"all done: closing in {left}s (any key keeps open)  v table/cards"
+        else:
+            foot = "q quit  v table/cards  up/down select  h hide done  r rescan"
+        self.put(h - 1, 1, foot, self.c["dim"])
+        s.refresh()
+
+    def draw_cards(self, vis, selected, h, w, now):
+        cols, width = card_grid(w)
+        rows = max(1, (h - 3) // CARD_HEIGHT)
+        first = max(0, selected // cols - rows + 1) * cols
+        left = (w - cols * (width + 1) + 1) // 2
+        parents = {a.key: a for a in self.agents}
+        for i, a in enumerate(vis[first:first + rows * cols]):
+            row, col = divmod(i, cols)
+            y, x = 2 + row * CARD_HEIGHT, left + col * (width + 1)
+            self.draw_card(a, parents.get(a.parent), now, y, x, width, h - 1)
+
+    def draw_card(self, a, parent, now, top, left, width, bottom):
+        if width < 4:
+            return
+        tl, tr, bl, br, hor, vert = "┌┐└┘─│" if self.utf8 else "++++-|"
+        edge = self.c["head"] if a.key == self.sel_key else self.c["dim"]
+        bar = hor * (width - 2)
+        for y in range(min(CARD_HEIGHT, bottom - top)):
+            if y == 0:
+                self.put(top, left, tl + bar + tr, edge)
+            elif y == CARD_HEIGHT - 1:
+                self.put(top + y, left, bl + bar + br, edge)
+            else:
+                self.put(top + y, left, vert, edge)
+                self.put(top + y, left + width - 1, vert, edge)
+        for y, x, text, color in card_lines(a, parent, now, width, self.utf8):
+            if top + y < bottom:
+                self.put(top + y, left + x, text, self.c.get(color, 0))
+
+    def draw_table(self, vis, keys, h, w, now):
         # the table gets up to half the screen when a detail pane fits under it
         detail_h = 10 if h >= 20 else 0
         top = 2
         list_h = max(1, h - top - 1 - 1 - (detail_h + 1 if detail_h else 0))
         head = " ".join(fit(t, wd) for t, wd in COLS) + " TASK"
         self.put(top, 1, head, self.c["dim"] | curses.A_UNDERLINE)
-        if not vis:
-            msg = "No subagents yet. They show up here when Claude Code or Codex starts one."
-            self.put(top + 2, 1, msg, self.c["dim"])
         start = 0
         if self.sel_key in keys:
             si = keys.index(self.sel_key)
@@ -669,14 +790,6 @@ class View:
 
         if detail_h and self.sel_key in keys:
             self.draw_detail(vis[keys.index(self.sel_key)], h - 1 - detail_h, detail_h, w, now)
-
-        if self.popup and not self.touched and self.idle_since:
-            left = int(self.linger - (now - self.idle_since)) + 1
-            foot = f"all done: closing in {left}s (press any key to keep it open)"
-        else:
-            foot = "q quit   up/down select   h hide done   r rescan"
-        self.put(h - 1, 1, foot, self.c["dim"])
-        s.refresh()
 
     def draw_detail(self, a, y0, hgt, w, now):
         self.put(y0, 0, "─" * w, self.c["dim"])
@@ -716,12 +829,12 @@ class View:
                 self.put(y + i, 9, ln, 0)
 
 
-def view(hours, popup, linger):
+def view(hours, popup, linger, cards=False):
     os.makedirs(VIEWS, exist_ok=True)
     mark = os.path.join(VIEWS, str(os.getpid()))
     open(mark, "w").close()
     try:
-        curses.wrapper(lambda scr: View(scr, hours, popup, linger).run())
+        curses.wrapper(lambda scr: View(scr, hours, popup, linger, cards).run())
     except KeyboardInterrupt:
         pass
     finally:
@@ -770,9 +883,11 @@ def terminal_cmd(inner):
     return None
 
 
-def open_terminal(hours, linger):
+def open_terminal(hours, linger, cards=False):
     inner = [sys.executable, os.path.abspath(__file__), "view", "--popup",
              "--hours", str(hours), "--linger", str(linger)]
+    if cards:
+        inner.append("--cards")
     cmd = terminal_cmd(inner)
     if not cmd:
         log("no terminal program found (set AGENTWATCH_TERMINAL)")
@@ -790,7 +905,7 @@ def log(msg):
     print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
 
 
-def watch(hours, linger):
+def watch(hours, linger, cards=False):
     sc = Scanner(hours)
     seen = {a.key for a in sc.scan()}
     log(f"watching ({len(seen)} subagents already known)")
@@ -809,7 +924,7 @@ def watch(hours, linger):
                 f" {task_label(a)!r} ({a.status})")
         if any(a.status == "running" for a in new) and not view_open() \
                 and time.time() - last_open > 10:
-            if open_terminal(hours, linger):
+            if open_terminal(hours, linger, cards):
                 last_open = time.time()
                 log("opened a view")
 
@@ -824,23 +939,24 @@ def main(argv=None):
         p.add_argument("--hours", type=float, default=6,
                        help="show subagents active in the last N hours (default 6)")
         if name in ("view", "watch"):
+            p.add_argument("--cards", action="store_true", help="start in card view (v toggles)")
             p.add_argument("--linger", type=int, default=30,
                            help="popup closes N s after the last subagent ends (default 30)")
         if name == "view":
             p.add_argument("--popup", action="store_true",
                            help="opened by the watcher: closes itself when all are done")
-    args = ap.parse_args(argv)
-    cmd = args.cmd or "view"
+    argv = sys.argv[1:] if argv is None else argv
+    args = ap.parse_args(["view", *argv] if not argv or argv[0] == "--cards" else argv)
+    cmd = args.cmd
     if cmd == "list":
         print_list(args.hours)
     elif cmd == "watch":
         try:
-            watch(args.hours, args.linger)
+            watch(args.hours, args.linger, args.cards)
         except KeyboardInterrupt:
             pass
     else:
-        hours = getattr(args, "hours", 6)
-        view(hours, getattr(args, "popup", False), getattr(args, "linger", 30))
+        view(args.hours, args.popup, args.linger, args.cards)
 
 
 if __name__ == "__main__":
