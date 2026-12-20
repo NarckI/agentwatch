@@ -37,6 +37,8 @@ CLAUDE_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude"
 CODEX_DIR = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
 RUN = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "agentwatch")
 VIEWS = os.path.join(RUN, "views")
+CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
+                      "agentwatch", "config.json")
 
 STALE = 600          # running, but no log write for this long: "stale"
 NO_META_GRACE = 120  # Claude log without meta.json: running while written this recently
@@ -524,6 +526,75 @@ def print_list(hours):
         print(line + " " + fit(task_label(a), rest).rstrip())
 
 
+# ---------------------------------------------------------------- settings
+
+LAYOUTS = ("table", "cards")
+# role -> (256-colour number, 8-colour fallback). -1 = the terminal's own colour.
+THEMES = {
+    "default": {"run": (2, 2), "stale": (3, 3), "claude": (173, 3), "codex": (74, 6),
+                "head": (6, 6), "dim": (244, 7)},
+    "ocean":   {"run": (79, 6), "stale": (221, 3), "claude": (209, 1), "codex": (117, 6),
+                "head": (39, 4), "dim": (67, 4)},
+    "forest":  {"run": (114, 2), "stale": (186, 3), "claude": (180, 3), "codex": (108, 2),
+                "head": (150, 2), "dim": (65, 2)},
+    "sunset":  {"run": (215, 3), "stale": (204, 1), "claude": (209, 1), "codex": (183, 5),
+                "head": (213, 5), "dim": (139, 5)},
+    "mono":    {"run": (-1, -1), "stale": (250, 7), "claude": (255, 7), "codex": (250, 7),
+                "head": (-1, -1), "dim": (242, 7)},
+    "contrast": {"run": (46, 2), "stale": (226, 3), "claude": (208, 1), "codex": (51, 6),
+                 "head": (15, 7), "dim": (250, 7)},
+}
+DEFAULTS = {"layout": "table", "theme": "default"}
+
+
+def load_settings(path=None):
+    """Saved settings merged over the defaults; unknown or bad values are ignored."""
+    out = dict(DEFAULTS)
+    try:
+        with open(path or CONFIG) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return out
+    if isinstance(data, dict):
+        if data.get("layout") in LAYOUTS:
+            out["layout"] = data["layout"]
+        if data.get("theme") in THEMES:
+            out["theme"] = data["theme"]
+    return out
+
+
+def save_settings(changes, path=None):
+    path = path or CONFIG
+    cfg = load_settings(path)
+    cfg.update(changes)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cfg, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+    return cfg
+
+
+def next_theme(name):
+    names = list(THEMES)
+    return names[(names.index(name) + 1) % len(names)] if name in names else names[0]
+
+
+def setting_cmd(key, value, choices):
+    """`agentwatch layout|theme [value]`: show or change a saved setting."""
+    cur = load_settings()[key]
+    if value is None:
+        print(f"{key}: {cur}   (choices: {', '.join(choices)})")
+        return 0
+    if value not in choices:
+        print(f"Unknown {key} {value!r}. Choices: {', '.join(choices)}", file=sys.stderr)
+        return 2
+    save_settings({key: value})
+    print(f"{key} set to {value}. New views and popups use it.")
+    return 0
+
+
 # ---------------------------------------------------------------- live view
 
 CARD_HEIGHT = 10
@@ -597,9 +668,11 @@ def card_lines(a, parent, now, width, utf8):
 
 
 class View:
-    def __init__(self, scr, hours, popup, linger, cards=False):
+    def __init__(self, scr, hours, popup, linger, layout=None):
         self.scr = scr
-        self.cards = cards
+        cfg = load_settings()
+        self.cards = (layout or cfg["layout"]) == "cards"
+        self.theme = cfg["theme"]
         self.utf8 = locale.nl_langinfo(locale.CODESET).lower().replace("-", "") == "utf8"
         self.scanner = Scanner(hours)
         self.hours = hours
@@ -615,6 +688,7 @@ class View:
 
     def colors(self):
         self.c = {k: 0 for k in ("run", "stale", "dim", "claude", "codex", "head", "sel")}
+        self.c["sel"] = curses.A_REVERSE
         if not curses.has_colors():
             self.c["dim"] = curses.A_DIM
             self.c["sel"] = curses.A_REVERSE
@@ -626,13 +700,10 @@ class View:
         except curses.error:
             bg = curses.COLOR_BLACK
         many = curses.COLORS >= 256
-        pairs = {
-            "run": curses.COLOR_GREEN, "stale": curses.COLOR_YELLOW,
-            "claude": 173 if many else curses.COLOR_YELLOW,
-            "codex": 74 if many else curses.COLOR_CYAN,
-            "head": curses.COLOR_CYAN, "dim": 244 if many else curses.COLOR_WHITE,
-        }
-        for i, (k, fg) in enumerate(pairs.items(), 1):
+        for i, (k, (c256, c8)) in enumerate(THEMES[self.theme].items(), 1):
+            fg = c256 if many else c8
+            if fg == -1 and bg != -1:
+                fg = curses.COLOR_WHITE
             curses.init_pair(i, fg, bg)
             self.c[k] = curses.color_pair(i)
         self.c["run"] |= curses.A_BOLD
@@ -650,6 +721,12 @@ class View:
                 self.scr.addnstr(y, x, s, w - x - (1 if y == h - 1 else 0), attr)
             except curses.error:
                 pass
+
+    def save(self, changes):
+        try:
+            save_settings(changes)
+        except OSError:
+            pass                          # read-only config dir: the change lasts this session
 
     def visible(self):
         if self.hide_done:
@@ -691,6 +768,11 @@ class View:
                 self.sel_key = keys[max(0, i - 1)]
             elif k == ord("v"):
                 self.cards = not self.cards
+                self.save({"layout": "cards" if self.cards else "table"})
+            elif k == ord("t"):
+                self.theme = next_theme(self.theme)
+                self.colors()
+                self.save({"theme": self.theme})
             elif k == ord("h"):
                 self.hide_done = not self.hide_done
             elif k == ord("r"):
@@ -720,9 +802,10 @@ class View:
 
         if self.popup and not self.touched and self.idle_since:
             left = int(self.linger - (now - self.idle_since)) + 1
-            foot = f"all done: closing in {left}s (any key keeps open)  v table/cards"
+            foot = f"all done: closing in {left}s (any key keeps open)"
         else:
-            foot = "q quit  v table/cards  up/down select  h hide done  r rescan"
+            foot = (f"q quit  v table/cards  t theme ({self.theme})  up/down select"
+                    "  h hide done  r rescan")
         self.put(h - 1, 1, foot, self.c["dim"])
         s.refresh()
 
@@ -829,12 +912,12 @@ class View:
                 self.put(y + i, 9, ln, 0)
 
 
-def view(hours, popup, linger, cards=False):
+def view(hours, popup, linger, layout=None):
     os.makedirs(VIEWS, exist_ok=True)
     mark = os.path.join(VIEWS, str(os.getpid()))
     open(mark, "w").close()
     try:
-        curses.wrapper(lambda scr: View(scr, hours, popup, linger, cards).run())
+        curses.wrapper(lambda scr: View(scr, hours, popup, linger, layout).run())
     except KeyboardInterrupt:
         pass
     finally:
@@ -883,11 +966,9 @@ def terminal_cmd(inner):
     return None
 
 
-def open_terminal(hours, linger, cards=False):
+def open_terminal(hours, linger):
     inner = [sys.executable, os.path.abspath(__file__), "view", "--popup",
              "--hours", str(hours), "--linger", str(linger)]
-    if cards:
-        inner.append("--cards")
     cmd = terminal_cmd(inner)
     if not cmd:
         log("no terminal program found (set AGENTWATCH_TERMINAL)")
@@ -905,7 +986,7 @@ def log(msg):
     print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
 
 
-def watch(hours, linger, cards=False):
+def watch(hours, linger):
     sc = Scanner(hours)
     seen = {a.key for a in sc.scan()}
     log(f"watching ({len(seen)} subagents already known)")
@@ -924,7 +1005,7 @@ def watch(hours, linger, cards=False):
                 f" {task_label(a)!r} ({a.status})")
         if any(a.status == "running" for a in new) and not view_open() \
                 and time.time() - last_open > 10:
-            if open_terminal(hours, linger, cards):
+            if open_terminal(hours, linger):
                 last_open = time.time()
                 log("opened a view")
 
@@ -934,29 +1015,42 @@ def watch(hours, linger, cards=False):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="agentwatch", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd")
+    for name, choices in (("layout", LAYOUTS), ("theme", tuple(THEMES))):
+        p = sub.add_parser(name, help=f"show or set the saved {name}")
+        p.add_argument("value", nargs="?", help=", ".join(choices))
     for name in ("view", "list", "watch"):
         p = sub.add_parser(name)
         p.add_argument("--hours", type=float, default=6,
                        help="show subagents active in the last N hours (default 6)")
+        if name == "view":
+            g = p.add_mutually_exclusive_group()
+            g.add_argument("--cards", dest="layout", action="store_const", const="cards",
+                           help="cards this time, without changing the saved layout")
+            g.add_argument("--table", dest="layout", action="store_const", const="table",
+                           help="table this time, without changing the saved layout")
         if name in ("view", "watch"):
-            p.add_argument("--cards", action="store_true", help="start in card view (v toggles)")
             p.add_argument("--linger", type=int, default=30,
                            help="popup closes N s after the last subagent ends (default 30)")
         if name == "view":
             p.add_argument("--popup", action="store_true",
                            help="opened by the watcher: closes itself when all are done")
     argv = sys.argv[1:] if argv is None else argv
-    args = ap.parse_args(["view", *argv] if not argv or argv[0] == "--cards" else argv)
+    args = ap.parse_args(["view", *argv] if not argv or argv[0] in ("--cards", "--table")
+                         else argv)
     cmd = args.cmd
-    if cmd == "list":
+    if cmd == "layout":
+        sys.exit(setting_cmd("layout", args.value, LAYOUTS))
+    elif cmd == "theme":
+        sys.exit(setting_cmd("theme", args.value, tuple(THEMES)))
+    elif cmd == "list":
         print_list(args.hours)
     elif cmd == "watch":
         try:
-            watch(args.hours, args.linger, args.cards)
+            watch(args.hours, args.linger)
         except KeyboardInterrupt:
             pass
     else:
-        view(args.hours, args.popup, args.linger, args.cards)
+        view(args.hours, args.popup, args.linger, args.layout)
 
 
 if __name__ == "__main__":

@@ -285,5 +285,45 @@ class FormatTests(unittest.TestCase):
             del os.environ["AGENTWATCH_TERMINAL"]
 
 
+class SettingsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "sub", "config.json")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_defaults_when_missing_or_broken(self):
+        self.assertEqual(aw.load_settings(self.path), aw.DEFAULTS)
+        os.makedirs(os.path.dirname(self.path))
+        with open(self.path, "w") as f:
+            f.write("{not json")
+        self.assertEqual(aw.load_settings(self.path), aw.DEFAULTS)
+
+    def test_save_round_trip_keeps_other_keys(self):
+        aw.save_settings({"layout": "cards"}, self.path)
+        aw.save_settings({"theme": "ocean"}, self.path)
+        self.assertEqual(aw.load_settings(self.path), {"layout": "cards", "theme": "ocean"})
+
+    def test_bad_values_ignored(self):
+        os.makedirs(os.path.dirname(self.path))
+        with open(self.path, "w") as f:
+            json.dump({"layout": "grid", "theme": "nope"}, f)
+        self.assertEqual(aw.load_settings(self.path), aw.DEFAULTS)
+
+    def test_next_theme_cycles(self):
+        names = list(aw.THEMES)
+        self.assertEqual(aw.next_theme(names[-1]), names[0])
+        self.assertEqual(aw.next_theme(names[0]), names[1])
+        self.assertEqual(aw.next_theme("gone"), names[0])
+
+    def test_themes_cover_every_role(self):
+        roles = set(aw.THEMES["default"])
+        for name, theme in aw.THEMES.items():
+            self.assertEqual(set(theme), roles, name)
+            for c256, c8 in theme.values():
+                self.assertTrue(-1 <= c256 < 256 and -1 <= c8 < 8, name)
+
+
 if __name__ == "__main__":
     unittest.main()
