@@ -161,6 +161,66 @@ class CodexTests(Base):
         self.assertEqual((a.status, a.last_text), ("done", "OK"))
 
 
+class TreeTests(Base):
+    def claude_sub(self, name, spawns=(), spawn_id="", finished=True, t=0):
+        d = os.path.join(self.claude, "projects", "-home-x", "sess", "subagents")
+        os.makedirs(d, exist_ok=True)
+        log = os.path.join(d, f"agent-{name}.jsonl")
+        blocks = [{"type": "tool_use", "name": "Agent", "id": sid, "input": {}} for sid in spawns]
+        write_lines(log, [
+            {"type": "user", "timestamp": iso(self.now - 100 + t),
+             "message": {"content": name}},
+            {"type": "assistant", "timestamp": iso(self.now - 90 + t),
+             "message": {"id": name, "model": "claude-opus-5-5", "content": blocks}}])
+        with open(log[:-6] + ".meta.json", "w") as f:
+            json.dump({"agentType": name, "description": name, "toolUseId": spawn_id,
+                       "finished": finished}, f)
+
+    def test_claude_nested(self):
+        self.claude_sub("top", spawns=["t1", "t2"], spawn_id="main1", t=0)
+        self.claude_sub("kidA", spawns=["t3"], spawn_id="t1", t=1)
+        self.claude_sub("kidB", spawn_id="t2", t=2)
+        self.claude_sub("grandkid", spawn_id="t3", finished=False, t=3)
+        self.claude_sub("other", spawn_id="main2", t=-50)
+        rows = [(a.prefix + a.kind, a.status) for a in self.scanner().scan(self.now)]
+        self.assertEqual(rows, [
+            ("top", "done"),             # first: a running grandchild counts for it
+            ("├─ kidA", "done"),
+            ("│  └─ grandkid", "running"),
+            ("└─ kidB", "done"),
+            ("other", "done"),
+        ])
+
+    def test_claude_parent_agent_id(self):
+        self.claude_sub("top", spawn_id="m", t=0)          # no Agent call in its log
+        self.claude_sub("kid", spawn_id="zz", t=1)
+        mp = os.path.join(self.claude, "projects", "-home-x", "sess", "subagents", "agent-kid.meta.json")
+        m = json.load(open(mp)); m["parentAgentId"] = "top"; json.dump(m, open(mp, "w"))
+        rows = [a.prefix + a.kind for a in self.scanner().scan(self.now)]
+        self.assertEqual(rows, ["top", "└─ kid"])
+
+    def test_hide_done_keeps_parents_of_running(self):
+        self.claude_sub("top", spawns=["t1"], spawn_id="m", t=0)
+        self.claude_sub("kid", spawn_id="t1", finished=False, t=1)
+        self.claude_sub("old", spawn_id="m2", t=-50)
+        active = [a.kind for a in self.scanner().scan(self.now) if a.active]
+        self.assertEqual(active, ["top", "kid"])
+
+    def test_codex_nested(self):
+        day = datetime.fromtimestamp(self.now).strftime("%Y/%m/%d")
+        d = os.path.join(self.codex, "sessions", day)
+        os.makedirs(d, exist_ok=True)
+        for tid, parent, path, t in (("c1", "root", "/root/a", 0), ("c2", "c1", "/root/a/b", 1)):
+            write_lines(os.path.join(d, f"rollout-{tid}.jsonl"), [
+                {"type": "session_meta", "timestamp": iso(self.now - 50 + t), "payload": {
+                    "id": tid, "parent_thread_id": parent, "thread_source": "subagent",
+                    "agent_path": path, "timestamp": iso(self.now - 50 + t)}},
+                {"type": "event_msg", "timestamp": iso(self.now - 49 + t),
+                 "payload": {"type": "task_started"}}])
+        rows = [a.prefix + a.task for a in self.scanner().scan(self.now)]
+        self.assertEqual(rows, ["/root/a", "└─ /root/a/b"])
+
+
 class FormatTests(unittest.TestCase):
     def test_formats(self):
         self.assertEqual(aw.fmt_tok(0), "-")

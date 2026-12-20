@@ -148,6 +148,17 @@ class Agent:
         self.finished = None      # True/False when the log says, else None
         self.mtime = 0
         self.status = "running"   # running | stale | done
+        # tree links: Claude = toolUseId of the Agent call that started it, found among
+        # another subagent's Agent calls; Codex = parent_thread_id vs another's thread id
+        self.spawn_id = ""        # Claude: toolUseId from meta
+        self.agent_id = ""        # Claude: <id> of agent-<id>.jsonl
+        self.parent_id = ""       # Claude: parentAgentId from meta (nested agents)
+        self.spawns = set()       # Claude: ids of the Agent/Task calls this agent made
+        self.thread = ""          # Codex: own thread id
+        self.parent = None        # key of the parent subagent, if it is in the list
+        self.prefix = ""          # tree guides drawn before the agent type
+        self.active = True        # it or something under it is not done
+        self.nkids = 0
 
     def settle(self, now):
         last = max(self.last or 0, self.mtime or 0)
@@ -206,6 +217,7 @@ class ClaudeTracker:
         self.seen_msgs = set()
         self.a = Agent("claude", path)
         self.a.session = os.path.basename(os.path.dirname(os.path.dirname(path)))
+        self.a.agent_id = os.path.basename(path)[len("agent-"):-len(".jsonl")]
 
     def update(self):
         a = self.a
@@ -240,6 +252,8 @@ class ClaudeTracker:
                 if not isinstance(b, dict):
                     continue
                 if b.get("type") == "tool_use":
+                    if b.get("name") in ("Agent", "Task") and b.get("id"):
+                        self.a.spawns.add(b["id"])
                     a.now = tool_brief(b.get("name", "?"), b.get("input"))
                 elif b.get("type") == "text" and b.get("text", "").strip():
                     a.last_text = b["text"]
@@ -264,6 +278,8 @@ class ClaudeTracker:
         a.name = a.task = m.get("description") or a.name
         a.model = a.model or m.get("model", "")
         a.depth = m.get("spawnDepth") or 1
+        a.spawn_id = m.get("toolUseId") or ""
+        a.parent_id = m.get("parentAgentId") or ""
         a.background = m.get("requestShape") == "background"
         # written at launch without "finished"; it is added (true) at the end
         a.finished = bool(m.get("finished", False))
@@ -283,6 +299,7 @@ class CodexTracker:
         a.depth = spawn.get("depth") or 1
         a.cwd = meta.get("cwd", "")
         a.session = meta.get("parent_thread_id") or spawn.get("parent_thread_id") or ""
+        a.thread = meta.get("id") or ""
         a.start = parse_ts(meta.get("timestamp"))
         a.finished = False
 
@@ -388,9 +405,7 @@ class Scanner:
             a.settle(now)
             if now - max(a.last or 0, a.mtime) <= self.keep:
                 agents.append(a)
-        order = {"running": 0, "stale": 1, "done": 2}
-        agents.sort(key=lambda a: (order[a.status], -(a.start or a.mtime)))
-        return agents
+        return tree_order(agents)
 
     def codex_files(self, now):
         out = []
@@ -401,16 +416,83 @@ class Scanner:
         return out
 
 
+ORDER = {"running": 0, "stale": 1, "done": 2}
+
+
+def tree_order(agents):
+    """Sort into a tree: each subagent right under the one that spawned it.
+
+    Top-level rows: running first (counting anything running below them), then
+    newest first. Children: in the order they were started. Sets parent, prefix
+    ("├─ ", "│  └─ ", ...), active and nkids on every agent.
+    """
+    by_spawn = {sid: a.key for a in agents for sid in a.spawns}
+    by_thread = {a.thread: a.key for a in agents if a.thread}
+    by_agent = {a.agent_id: a.key for a in agents if a.agent_id}
+    keys = {a.key for a in agents}
+    kids = {}
+    for a in agents:
+        if a.tool == "claude":
+            a.parent = by_agent.get(a.parent_id) or by_spawn.get(a.spawn_id)
+        else:
+            a.parent = by_thread.get(a.session)
+        if a.parent == a.key or a.parent not in keys:
+            a.parent = None
+        if a.parent:
+            kids.setdefault(a.parent, []).append(a)
+    for ch in kids.values():
+        ch.sort(key=lambda a: a.start or a.mtime)
+
+    rank = {}
+
+    def subtree_rank(a, seen):
+        if a.key in rank:
+            return rank[a.key]
+        seen.add(a.key)
+        r = min([ORDER[a.status]] + [subtree_rank(c, seen) for c in kids.get(a.key, [])
+                                     if c.key not in seen])
+        rank[a.key] = r
+        return r
+
+    for a in agents:
+        subtree_rank(a, set())
+    # a parent link that loops back (shouldn't happen) would leave no root: break it
+    roots = [a for a in agents if not a.parent]
+    out, placed = [], set()
+
+    def walk(a, prefix, guide):
+        if a.key in placed:
+            return
+        placed.add(a.key)
+        a.prefix = prefix
+        a.active = rank[a.key] < ORDER["done"]
+        ch = kids.get(a.key, [])
+        a.nkids = len(ch)
+        out.append(a)
+        for i, c in enumerate(ch):
+            last = i == len(ch) - 1
+            walk(c, guide + ("└─ " if last else "├─ "), guide + ("   " if last else "│  "))
+
+    roots.sort(key=lambda a: (rank[a.key], -(a.start or a.mtime)))
+    for r in roots:
+        walk(r, "", "")
+    for a in agents:                   # anything only reachable through a loop
+        if a.key not in placed:
+            a.parent = None
+            walk(a, "", "")
+    return out
+
+
 # ---------------------------------------------------------------- list (plain text)
 
 COLS = [  # title, width
-    ("STATUS", 7), ("TOOL", 6), ("AGENT", 18), ("MODEL", 15), ("EFFORT", 6),
+    ("STATUS", 7), ("TOOL", 6), ("AGENT", 22), ("MODEL", 15), ("EFFORT", 6),
     ("TIME", 7), ("OUT", 5), ("CTX", 5),
 ]
 
 
 def row_cells(a, now):
-    return [a.status, a.tool, a.kind or "?", short_model(a.model), a.effort or "-",
+    return [a.status, a.tool, a.prefix + (a.kind or "?"), short_model(a.model), a.effort or "-",
             fmt_dur(a.elapsed(now)), fmt_tok(a.out_tok), fmt_tok(a.ctx_tok)]
 
 
@@ -495,7 +577,7 @@ class View:
 
     def visible(self):
         if self.hide_done:
-            return [a for a in self.agents if a.status != "done"]
+            return [a for a in self.agents if a.active]
         return self.agents
 
     def run(self):
@@ -551,7 +633,7 @@ class View:
             self.sel_key = keys[0] if keys else None
 
         # the table gets up to half the screen when a detail pane fits under it
-        detail_h = 9 if h >= 20 else 0
+        detail_h = 10 if h >= 20 else 0
         top = 2
         list_h = max(1, h - top - 1 - 1 - (detail_h + 1 if detail_h else 0))
         head = " ".join(fit(t, wd) for t, wd in COLS) + " TASK"
@@ -600,6 +682,9 @@ class View:
         self.put(y0, 0, "─" * w, self.c["dim"])
         who = "Claude Code" if a.tool == "claude" else "Codex"
         bits = [f"{who} subagent", f"depth {a.depth}"]
+        if a.nkids:
+            bits.append(f"{a.nkids} subagent{'s' if a.nkids > 1 else ''} under it")
+        parent = next((p for p in self.agents if p.key == a.parent), None)
         if a.background:
             bits.append("background")
         lines = [
@@ -608,6 +693,8 @@ class View:
             ("where", f"{tilde(a.cwd)}  ·  session {a.session[:8]}"),
             ("now", a.now or "-"),
         ]
+        if parent:
+            lines.insert(1, ("parent", f"{parent.kind or '?'}  ·  {task_label(parent)}"))
         if a.tool == "codex":
             lines.insert(1, ("name", task_label(a)))
         else:
