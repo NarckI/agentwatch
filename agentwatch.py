@@ -35,9 +35,9 @@ import unicodedata
 from datetime import datetime, timedelta
 
 HOME = os.path.expanduser("~")
-CLAUDE_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
-CODEX_DIR = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
-RUN = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "agentwatch")
+CACHE = os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache")
+RUN = (os.path.join(os.environ["XDG_RUNTIME_DIR"], "agentwatch")
+       if os.environ.get("XDG_RUNTIME_DIR") else os.path.join(CACHE, "agentwatch", "run"))
 VIEWS = os.path.join(RUN, "views")
 CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
                       "agentwatch", "config.json")
@@ -398,18 +398,100 @@ def codex_meta(path):
 
 # ---------------------------------------------------------------- scanning
 
+TOOL_DIRS = {
+    "claude": ("claude", ".claude", "claude-code", "Claude", "Claude Code", "com.anthropic.claudecode"),
+    "codex": ("codex", ".codex", "Codex", "com.openai.codex"),
+}
+EDITORS = ("Code", "Code - Insiders", "Cursor", "VSCodium")
+EXTENSIONS = {
+    "anthropic.claude-code": ("claude", ".claude", "claude-code"),
+    "openai.chatgpt": ("codex", ".codex"),
+    "openai.codex": ("codex", ".codex"),
+}
+
+
+def editor_roots(editor):
+    """Look only in extension-owned storage, including named profiles."""
+    patterns = ("User/globalStorage", "User/workspaceStorage/*",
+                "User/profiles/*/globalStorage", "logs/*/window*/exthost")
+    for pattern in patterns:
+        for storage in glob.iglob(os.path.join(glob.escape(editor), pattern)):
+            for extension, names in EXTENSIONS.items():
+                folder = os.path.join(storage, extension)
+                if os.path.isdir(folder):
+                    yield names[0], folder
+                    for name in names:
+                        yield names[0], os.path.join(folder, name)
+
+
+def data_roots():
+    """Candidate tool homes shared by snapshots, views and the watcher."""
+    join = os.path.join
+    for tool, key in (("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME")):
+        if os.getenv(key):
+            yield tool, os.path.expanduser(os.environ[key])
+
+    home = os.path.expanduser("~")
+    homes = [home]
+    for pattern in (".var/app/*", "snap/*/current", "snap/*/common"):
+        homes.extend(glob.glob(join(glob.escape(home), pattern)))
+
+    bases = {join(home, "Library/Application Support")}
+    for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
+        if os.getenv(key):
+            bases.add(os.path.expanduser(os.environ[key]))
+    for root in homes:
+        yield "claude", join(root, ".claude")
+        yield "codex", join(root, ".codex")
+        for sub in (".config", ".local/share", ".local/state"):
+            bases.add(join(root, sub))
+        if root != home:
+            # Flatpak redirects XDG directories directly under the app home.
+            bases.update(join(root, sub) for sub in ("config", "data", "state"))
+
+    for base in sorted(bases):
+        if not os.path.isdir(base):
+            continue
+        for tool, names in TOOL_DIRS.items():
+            for name in names:
+                folder = join(base, name)
+                if os.path.isdir(folder):
+                    yield tool, folder
+                    yield tool, join(folder, "." + tool)
+        for name in EDITORS:
+            editor = join(base, name)
+            if os.path.isdir(editor):
+                yield from editor_roots(editor)
+
+
+def log_dirs(roots, tool, override, child):
+    homes = [override] if override is not None else (root for kind, root in roots if kind == tool)
+    paths = (os.path.join(root, child) for root in homes)
+    return list(dict.fromkeys(os.path.realpath(p) for p in paths if os.path.isdir(p)))
+
+
+def log_files(dirs, pattern):
+    for folder in dirs:
+        for path in glob.iglob(os.path.join(glob.escape(folder), pattern)):
+            yield os.path.realpath(path)
+
+
 class Scanner:
-    def __init__(self, hours=24, claude_dir=CLAUDE_DIR, codex_dir=CODEX_DIR):
+    def __init__(self, hours=24, claude_dir=None, codex_dir=None):
         self.keep = hours * 3600
         self.claude_dir = claude_dir
         self.codex_dir = codex_dir
+        self.projects = []
+        self.sessions = []
         self.trackers = {}
         self.codex_skip = set()
 
     def scan(self, now=None, stale_after=STALE):
         now = now or time.time()
-        pattern = os.path.join(self.claude_dir, "projects", "*", "*", "subagents", "agent-*.jsonl")
-        for p in glob.glob(pattern):
+        roots = list(data_roots()) if self.claude_dir is None or self.codex_dir is None else []
+        self.projects = log_dirs(roots, "claude", self.claude_dir, "projects")
+        self.sessions = log_dirs(roots, "codex", self.codex_dir, "sessions")
+        for p in log_files(self.projects, "*/*/subagents/agent-*.jsonl"):
             if p not in self.trackers:
                 try:
                     if now - os.stat(p).st_mtime > self.keep:
@@ -444,13 +526,20 @@ class Scanner:
                 agents.append(a)
         return tree_order(agents)
 
+    def empty_message(self):
+        missing = []
+        if not self.projects:
+            missing.append("Claude Code")
+        if not self.sessions:
+            missing.append("Codex")
+        if missing:
+            return " and ".join(missing) + " logs not found yet. Start a Claude Code or Codex subagent."
+        return "Start a Claude Code or Codex subagent to see it here."
+
     def codex_files(self, now):
-        out = []
         for i in range(max(CODEX_DAYS, int(self.keep // 86400) + 1)):
             day = datetime.fromtimestamp(now) - timedelta(days=i)
-            out += glob.glob(os.path.join(self.codex_dir, "sessions", day.strftime("%Y/%m/%d"),
-                                          "rollout-*.jsonl"))
-        return out
+            yield from log_files(self.sessions, day.strftime("%Y/%m/%d/rollout-*.jsonl"))
 
 
 ORDER = {"running": 0, "stale": 1, "done": 2}
@@ -546,9 +635,10 @@ def fit(s, w):
 
 def print_list(hours):
     now = time.time()
-    agents = Scanner(hours).scan(now)
+    scanner = Scanner(hours)
+    agents = scanner.scan(now)
     if not agents:
-        print(f"No subagents in the last {hours:g} h.")
+        print(f"No subagents in the last {hours:g} h. {scanner.empty_message()}")
         return
     width = shutil.get_terminal_size((120, 20)).columns
     head = " ".join(fit(t, w) for t, w in COLS)
@@ -942,7 +1032,7 @@ class View:
         else:
             self.draw_table(vis, keys, h, w, now)
         if not vis:
-            msg = "No subagents yet. They show up here when Claude Code or Codex starts one."
+            msg = self.scanner.empty_message()
             self.put(4, 1, msg, self.c["dim"])
 
         foot = (f"q quit  v layout  t theme ({self.theme})  up/down select"
@@ -1061,7 +1151,10 @@ class View:
 
 
 def view(hours, popup, linger, layout=None):
-    os.makedirs(VIEWS, exist_ok=True)
+    if not (sys.stdin.isatty() and sys.stdout.isatty()) or os.getenv("TERM") in (None, "", "dumb"):
+        print_list(hours)
+        return
+    os.makedirs(VIEWS, mode=0o700, exist_ok=True)
     mark = os.path.join(VIEWS, str(os.getpid()))
     open(mark, "w").close()
     try:
@@ -1098,21 +1191,50 @@ def view_open():
     return alive
 
 
+# Arguments before the child program, in detection order.
+TERMINALS = {
+    "gnome-terminal": ["--"],
+    "kgx": ["--"],
+    "ptyxis": ["--new-window", "--"],
+    "konsole": ["-e"],
+    "xfce4-terminal": ["-x"],
+    "kitty": [],
+    "alacritty": ["-e"],
+    "wezterm": ["start", "--"],
+    "foot": [],
+    "xterm": ["-e"],
+    "x-terminal-emulator": ["-e"],
+}
+
+
 def terminal_cmd(inner):
-    """Command that opens a terminal window running `inner` (a list)."""
-    custom = os.environ.get("AGENTWATCH_TERMINAL")
-    if custom:                        # e.g. "kitty -e" or "gnome-terminal --"
-        return shlex.split(custom) + inner
-    if shutil.which("gnome-terminal"):
+    """Keep the child argv intact, including checkout paths with spaces."""
+    for key in ("AGENTWATCH_TERMINAL", "TERMINAL"):
+        try:
+            prefix = shlex.split(os.getenv(key, ""))
+        except ValueError:
+            continue
+        if not prefix:
+            continue
+        if key == "AGENTWATCH_TERMINAL":  # explicit command prefix, as supplied
+            return prefix + inner
+        if shutil.which(prefix[0]):
+            break
+    else:
+        terminal = next((t for t in TERMINALS if shutil.which(t)), None)
+        if not terminal:
+            return None
+        prefix = [terminal]
+
+    name = os.path.basename(prefix[0])
+    if prefix[-1] in ("--", "-e", "-x", "--execute"):
+        return prefix + inner
+    if name == "gnome-terminal":
         geometry = "100x12" if load_settings()["layout"] == "compact" else "124x26"
-        return ["gnome-terminal", "--title=agentwatch", f"--geometry={geometry}", "--"] + inner
-    for t, flag in (("kgx", "--"), ("konsole", "-e"), ("xfce4-terminal", "-x"),
-                    ("kitty", ""), ("alacritty", "-e"), ("foot", ""), ("xterm", "-e")):
-        if shutil.which(t):
-            return [t] + ([flag] if flag else []) + inner
-    if shutil.which("x-terminal-emulator"):
-        return ["x-terminal-emulator", "-e", shlex.join(inner)]
-    return None
+        prefix += ["--title=agentwatch", f"--geometry={geometry}"]
+    if name == "wezterm" and "start" in prefix:
+        return prefix + ["--"] + inner
+    return prefix + TERMINALS.get(name, ["-e"]) + inner
 
 
 def open_terminal(hours, linger):

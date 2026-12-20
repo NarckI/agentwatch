@@ -3,22 +3,41 @@
 # plus a background watcher that opens it in a terminal when a subagent starts.
 set -euo pipefail
 NAME=agentwatch
-DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+SELF="$(readlink -f "$0")"
+DIR="$(dirname "$SELF")"
 PY="$DIR/agentwatch.py"
-RUN="${XDG_RUNTIME_DIR:-/tmp}/$NAME"
+if [[ -n ${XDG_RUNTIME_DIR:-} ]]; then
+  RUN="$XDG_RUNTIME_DIR/$NAME"
+else
+  RUN="${XDG_CACHE_HOME:-$HOME/.cache}/$NAME/run"
+fi
 PIDF="$RUN/watch.pid"
 LOGF="$RUN/watch.log"
 AUTO="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/$NAME.desktop"
-mkdir -p "$RUN"
 
-# The watcher's pid: from the pid file, or one started some other way.
+# Check argv literally so stale pid files and regex characters in paths are safe.
+is_watcher() {
+  local -a args
+  [[ $1 =~ ^[1-9][0-9]*$ && -O /proc/$1 ]] || return 1
+  mapfile -n 3 -d '' -t args 2>/dev/null <"/proc/$1/cmdline" || return 1
+  [[ ${args[1]:-} == "$PY" && ${args[2]:-} == watch ]]
+}
+
 pid() {
-  if [[ -f $PIDF ]] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then cat "$PIDF"; return; fi
-  pgrep -u "$(id -u)" -f -- "$PY watch" | head -n1 | grep . || return 1
+  local p dir
+  if [[ -f $PIDF ]] && read -r p <"$PIDF" && is_watcher "$p"; then
+    echo "$p"; return
+  fi
+  for dir in /proc/[0-9]*; do
+    p=${dir##*/}
+    if is_watcher "$p"; then echo "$p"; return; fi
+  done
+  return 1
 }
 
 start() {
   if p="$(pid)"; then echo "Watcher already running (pid $p)."; return; fi
+  mkdir -p -m 700 "$RUN"
   setsid nohup python3 "$PY" watch "$@" >"$LOGF" 2>&1 < /dev/null &
   local np=$!
   echo "$np" >"$PIDF"
@@ -33,9 +52,9 @@ start() {
 stop() {
   local p
   if ! p="$(pid)"; then rm -f "$PIDF"; echo "Not running."; return; fi
-  if [[ "$(ps -o pgid= -p "$p" | tr -d ' ')" == "$p" ]]; then kill -- "-$p" 2>/dev/null || kill "$p"; else kill "$p"; fi
-  for _ in $(seq 25); do kill -0 "$p" 2>/dev/null || break; sleep 0.2; done
-  kill -0 "$p" 2>/dev/null && kill -9 "$p" 2>/dev/null
+  kill -- "-$p" 2>/dev/null || kill "$p"
+  for _ in {1..25}; do is_watcher "$p" || break; sleep 0.2; done
+  if is_watcher "$p"; then kill -9 "$p" 2>/dev/null || true; fi
   rm -f "$PIDF"; echo "Stopped."
 }
 
@@ -47,7 +66,16 @@ status() {
 autostart() {
   case "${1:-}" in
     on)  mkdir -p "$(dirname "$AUTO")"
-         printf '[Desktop Entry]\nType=Application\nName=agentwatch\nComment=Open a terminal when an AI agent starts a subagent\nExec=%s start\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\n' "$DIR/$NAME" >"$AUTO"
+         # Escape the Exec argument first, then the desktop file string.
+         executable=$(python3 - "$SELF" <<'PYEXEC'
+import sys
+path = sys.argv[1].replace("%", "%%")
+for char in ('\\', '"', '$', '`'):
+    path = path.replace(char, '\\' + char)
+print(path.replace('\\', '\\\\').replace('\n', '\\n').replace('\r', '\\r'))
+PYEXEC
+)
+         printf '[Desktop Entry]\nType=Application\nName=agentwatch\nComment=Open a terminal when an AI agent starts a subagent\nExec="%s" start\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\n' "$executable" >"$AUTO"
          echo "Autostart on ($AUTO)." ;;
     off) rm -f "$AUTO"; echo "Autostart off." ;;
     *)   [[ -f $AUTO ]] && echo "on" || echo "off" ;;
@@ -79,11 +107,11 @@ Usage: $NAME [command] [options]
   restart         stop, then start
   status          is the watcher running, is autostart on
   log [n]         last n lines of the watcher log (default 30)
-  autostart on|off  start the watcher at login (GNOME autostart)
+  autostart on|off  start the watcher at login (XDG autostart)
 Settings live in ${XDG_CONFIG_HOME:-~/.config}/agentwatch/config.json; popups use them too.
 Options for view/list/start: --hours N (default 6); view/start: --linger S
 (the popup closes S seconds after the last subagent ends, default 30).
-Terminal: gnome-terminal if present; override with AGENTWATCH_TERMINAL="kitty -e".
+Terminal: \$TERMINAL or auto-detected. Optional override: AGENTWATCH_TERMINAL="kitty -e".
 HELP
   ;;
   *) echo "Unknown command: $cmd (try: $NAME help)" >&2; exit 1 ;;

@@ -1,6 +1,9 @@
 """Tests for agentwatch: fake Claude Code and Codex logs in a temp folder."""
 import json
 import os
+import shutil
+import subprocess
+from pathlib import Path
 import tempfile
 import time
 import unittest
@@ -97,6 +100,183 @@ class Base(unittest.TestCase):
                          "payload": {"type": "task_complete", "last_agent_message": "OK"}})
         write_lines(log, rows)
         return log
+
+
+class DiscoveryTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.home = Path(self.tmp.name) / "home [test]"
+        self.home.mkdir()
+        env = mock.patch.dict(os.environ, {"HOME": str(self.home)}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def check_layout(self, claude, codex):
+        expected = []
+        for folder in claude:
+            self.claude = self.home / folder
+            expected.append(os.path.realpath(self.claude_agent()))
+        for folder in codex:
+            self.codex = self.home / folder
+            expected.append(os.path.realpath(self.codex_agent()))
+        self.assertCountEqual([a.key for a in aw.Scanner().scan(self.now)], expected)
+
+    def test_merge_defaults_and_environment(self):
+        for key in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME",
+                    "XDG_DATA_HOME", "XDG_STATE_HOME"):
+            os.environ[key] = str(self.home / key)
+        bases = [".config", ".local/share", ".local/state",
+                 "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"]
+        self.check_layout([".claude", "CLAUDE_CONFIG_DIR"] + [b + "/claude" for b in bases],
+                          [".codex", "CODEX_HOME"] + [b + "/codex" for b in bases])
+        self.assertEqual(len(self.scanner().scan(self.now)), 2)
+
+    def test_sandboxes_and_macos(self):
+        self.check_layout([".var/app/app.one/.claude", ".var/app/app.two/config/claude",
+                           "snap/test/current/.claude", "Library/Application Support/Claude Code"],
+                          [".var/app/app.one/data/codex", "snap/test/current/.config/codex",
+                           "snap/other/common/.codex", "Library/Application Support/Codex"])
+
+    def test_editor_storage(self):
+        self.check_layout([
+            ".config/Code/User/globalStorage/anthropic.claude-code/.claude",
+            "snap/code/current/.config/Code - Insiders/User/workspaceStorage/abc/anthropic.claude-code",
+            ".config/Cursor/logs/123/window1/exthost/anthropic.claude-code",
+        ], [
+            "Library/Application Support/Cursor/User/globalStorage/openai.chatgpt",
+            ".var/app/com.vscodium.codium/config/VSCodium/User/globalStorage/openai.chatgpt/.codex",
+            ".config/Code/User/profiles/abc/globalStorage/openai.codex/codex",
+        ])
+
+    def test_rescan_and_aliases(self):
+        scanner = aw.Scanner()
+        self.assertEqual(scanner.scan(self.now), [])
+        self.assertIn("Claude Code and Codex logs not found", scanner.empty_message())
+        self.claude = self.home / ".claude"
+        self.claude_agent()
+        (self.home / ".config").mkdir()
+        (self.home / ".config/claude").symlink_to(self.claude)
+        self.assertEqual(len(scanner.scan(self.now)), 1)
+        self.assertEqual(len(scanner.projects), 1)
+        self.assertTrue(scanner.empty_message().startswith("Codex logs not found"))
+        self.codex = self.home / ".codex"
+        log = Path(self.codex_agent())
+        log.with_name("rollout-alias.jsonl").symlink_to(log)
+        self.assertEqual(len(scanner.scan(self.now)), 2)
+        self.assertNotIn("not found", scanner.empty_message())
+
+
+class PortabilityTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.home = Path(self.tmp.name) / "home [sample]"
+        self.root = self.home / "agent 100%"
+        self.root.mkdir(parents=True)
+        for file in ("agentwatch", "agentwatch.py", "install.sh"):
+            shutil.copy2(Path(__file__).with_name(file), self.root)
+        self.env = {"HOME": str(self.home), "PATH": os.environ["PATH"]}
+
+    def cli(self, *args, program=None):
+        return subprocess.run([program or self.root / "agentwatch", *args],
+                              cwd=self.home, env=self.env, text=True,
+                              capture_output=True, check=True, timeout=10)
+
+    def test_empty_home(self):
+        for args in ((), ("list",)):
+            result = self.cli(*args)
+            self.assertIn("No subagents", result.stdout)
+            self.assertIn("Claude Code and Codex logs not found", result.stdout)
+            self.assertIn("Claude Code or Codex", result.stdout)
+            self.assertFalse(result.stderr)
+        self.assertEqual(list(self.home.iterdir()), [self.root])
+
+    def test_log_roots(self):
+        self.claude_agent()
+        self.codex_agent()
+        self.env["CLAUDE_CONFIG_DIR"] = self.claude
+        self.assertIn("Explore", self.cli("list").stdout)
+        del self.env["CLAUDE_CONFIG_DIR"]
+        self.env["CODEX_HOME"] = self.codex
+        self.assertIn("Dalton", self.cli("list").stdout)
+        del self.env["CODEX_HOME"]
+        Path(self.claude).rename(self.home / ".claude")
+        Path(self.codex).rename(self.home / ".codex")
+        output = self.cli("list").stdout
+        self.assertIn("Explore", output)
+        self.assertIn("Dalton", output)
+
+    def test_install_and_autostart(self):
+        install = self.root / "install.sh"
+        link = self.home / ".local/bin/agentwatch"
+        self.assertIn("PATH", self.cli(program=install).stderr)
+        self.assertEqual(link.resolve(), self.root / "agentwatch")
+        self.env["PATH"] = str(link.parent) + ":" + self.env["PATH"]
+        self.assertFalse(self.cli(program=install).stderr)
+        self.env["XDG_CONFIG_HOME"] = str(self.home / "settings")
+        self.cli("autostart", "on", program=link)
+        desktop = self.home / "settings/autostart/agentwatch.desktop"
+        target = str(link.resolve()).replace("%", "%%")
+        self.assertIn(f'Exec="{target}" start', desktop.read_text().splitlines())
+        self.assertNotIn("OnlyShowIn", desktop.read_text())
+        self.cli("autostart", "off")
+        self.assertFalse(desktop.exists())
+        self.cli("layout", "compact")
+        self.assertTrue((self.home / "settings/agentwatch/config.json").exists())
+
+    def test_watcher_runtime(self):
+        for key, directory in ((None, ".cache/agentwatch/run"),
+                               ("XDG_CACHE_HOME", "cache/agentwatch/run"),
+                               ("XDG_RUNTIME_DIR", "runtime/agentwatch")):
+            if key:
+                self.env[key] = str(self.home / directory.split("/")[0])
+            run = self.home / directory
+            try:
+                self.assertIn("Watcher started", self.cli("start").stdout)
+                self.assertTrue((run / "watch.pid").exists())
+                self.assertIn("watching", self.cli("log").stdout)
+                self.assertIn("already running", self.cli("start").stdout)
+            finally:
+                self.cli("stop")
+            self.assertFalse((run / "watch.pid").exists())
+
+    def test_popup_from_new_log(self):
+        terminal = self.home / "wezterm"
+        terminal.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/args"\n')
+        terminal.chmod(0o700)
+        self.env.update(TERMINAL="wezterm", CLAUDE_CONFIG_DIR=self.claude,
+                        PATH=str(self.home) + ":" + self.env["PATH"])
+        args = self.home / "args"
+        try:
+            self.cli("start")
+            self.claude_agent()
+            for _ in range(50):
+                if args.exists() and "--popup" in args.read_text():
+                    break
+                time.sleep(0.1)
+            self.assertTrue(args.exists(), self.cli("log").stdout)
+            argv = args.read_text().splitlines()
+            self.assertEqual(argv[:2], ["start", "--"])
+            self.assertEqual(argv[3:6], [str(self.root / "agentwatch.py"), "view", "--popup"])
+        finally:
+            self.cli("stop")
+
+    def test_terminal_detection(self):
+        inner = ["python3", "a path/test.py", "view"]
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(aw.shutil, "which") as which:
+            for name, flags in (("kgx", ["--"]), ("ptyxis", ["--new-window", "--"]),
+                                ("konsole", ["-e"]), ("xfce4-terminal", ["-x"]),
+                                ("kitty", []), ("alacritty", ["-e"]),
+                                ("wezterm", ["start", "--"]), ("foot", []),
+                                ("xterm", ["-e"]), ("x-terminal-emulator", ["-e"])):
+                which.side_effect = lambda t: t == name
+                self.assertEqual(aw.terminal_cmd(inner), [name] + flags + inner)
+            which.side_effect = lambda t: t in ("kitty", "wezterm")
+            os.environ["TERMINAL"] = "wezterm"
+            self.assertEqual(aw.terminal_cmd(inner), ["wezterm", "start", "--"] + inner)
+            os.environ["TERMINAL"] = "missing"
+            self.assertEqual(aw.terminal_cmd(inner), ["kitty"] + inner)
+            which.side_effect = lambda t: False
+            self.assertIsNone(aw.terminal_cmd(inner))
 
 
 class PopupTests(Base):
@@ -328,7 +508,9 @@ class TreeTests(Base):
         self.claude_sub("top", spawn_id="m", t=0)          # no Agent call in its log
         self.claude_sub("kid", spawn_id="zz", t=1)
         mp = os.path.join(self.claude, "projects", "-home-x", "sess", "subagents", "agent-kid.meta.json")
-        m = json.load(open(mp)); m["parentAgentId"] = "top"; json.dump(m, open(mp, "w"))
+        m = json.loads(Path(mp).read_text())
+        m["parentAgentId"] = "top"
+        Path(mp).write_text(json.dumps(m))
         rows = [a.prefix + a.kind for a in self.scanner().scan(self.now)]
         self.assertEqual(rows, ["top", "└─ kid"])
 
@@ -524,7 +706,7 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(aw.load_settings()["layout"], "cards")
 
     def test_popup_geometry(self):
-        with mock.patch.object(aw, "CONFIG", self.path), mock.patch.dict(os.environ, AGENTWATCH_TERMINAL=""), \
+        with mock.patch.object(aw, "CONFIG", self.path), mock.patch.dict(os.environ, AGENTWATCH_TERMINAL="", TERMINAL=""), \
                 mock.patch.object(aw.shutil, "which", return_value="gnome-terminal"):
             for layout, size in (("table", "124x26"), ("cards", "124x26"), ("compact", "100x12")):
                 aw.save_settings({"layout": layout})
