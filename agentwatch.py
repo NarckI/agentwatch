@@ -23,6 +23,7 @@ import curses
 import glob
 import json
 import locale
+import math
 import os
 import shlex
 import shutil
@@ -42,6 +43,7 @@ CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".
                       "agentwatch", "config.json")
 
 STALE = 600          # running, but no log write for this long: "stale"
+POPUP_STALE = 120    # bound the wait for missing completion markers
 NO_META_GRACE = 120  # Claude log without meta.json: running while written this recently
 POLL = 1.5           # seconds between scans
 CODEX_DAYS = 2       # Codex day folders to look in (today and yesterday)
@@ -166,12 +168,12 @@ class Agent:
         self.active = True        # it or something under it is not done
         self.nkids = 0
 
-    def settle(self, now):
-        last = max(self.last or 0, self.mtime or 0)
+    def settle(self, now, stale_after=STALE):
+        last = self.mtime or self.last or 0
         if self.finished is True:
             self.status = "done"
         elif self.finished is False:
-            self.status = "stale" if now - last > STALE else "running"
+            self.status = "stale" if now - last >= stale_after else "running"
         else:
             self.status = "running" if now - last < NO_META_GRACE else "done"
 
@@ -220,7 +222,9 @@ class ClaudeTracker:
         self.tail = Tail(path)
         self.meta_path = path[: -len(".jsonl")] + ".meta.json"
         self.meta_mtime = None
+        self.meta_finished = None
         self.seen_msgs = set()
+        self.end_turn = False
         self.a = Agent("claude", path)
         self.a.session = os.path.basename(os.path.dirname(os.path.dirname(path)))
         self.a.agent_id = os.path.basename(path)[len("agent-"):-len(".jsonl")]
@@ -239,6 +243,8 @@ class ClaudeTracker:
                 a.last = max(a.last or 0, ts)
             a.cwd = a.cwd or d.get("cwd", "")
             msg = d.get("message") or {}
+            if d.get("type") in ("user", "assistant"):
+                self.end_turn = msg.get("stop_reason") == "end_turn"
             if d.get("type") == "user" and not a.prompt:
                 a.prompt = text_of(msg.get("content"))
             if d.get("type") != "assistant":
@@ -264,6 +270,7 @@ class ClaudeTracker:
                 elif b.get("type") == "text" and b.get("text", "").strip():
                     a.last_text = b["text"]
         self.read_meta()
+        a.finished = self.end_turn or self.meta_finished
         return a
 
     def read_meta(self):
@@ -288,7 +295,7 @@ class ClaudeTracker:
         a.parent_id = m.get("parentAgentId") or ""
         a.background = m.get("requestShape") == "background"
         # written at launch without "finished"; it is added (true) at the end
-        a.finished = bool(m.get("finished", False))
+        self.meta_finished = bool(m.get("finished", False))
 
 
 # ---------------------------------------------------------------- Codex
@@ -352,6 +359,8 @@ class CodexTracker:
             elif t == "response_item" and pt == "message" and p.get("role") == "assistant":
                 txt = "\n".join(c.get("text", "") for c in p.get("content") or []
                                 if isinstance(c, dict))
+                if p.get("phase") == "final_answer":
+                    a.finished = True
                 if txt.strip():
                     a.last_text = txt
         return a
@@ -397,7 +406,7 @@ class Scanner:
         self.trackers = {}
         self.codex_skip = set()
 
-    def scan(self, now=None):
+    def scan(self, now=None, stale_after=STALE):
         now = now or time.time()
         pattern = os.path.join(self.claude_dir, "projects", "*", "*", "subagents", "agent-*.jsonl")
         for p in glob.glob(pattern):
@@ -430,7 +439,7 @@ class Scanner:
                 del self.trackers[p]
                 continue
             a = tr.update()
-            a.settle(now)
+            a.settle(now, stale_after)
             if now - max(a.last or 0, a.mtime) <= self.keep:
                 agents.append(a)
         return tree_order(agents)
@@ -745,6 +754,49 @@ def card_lines(a, parent, now, width, utf8, short=False):
     return lines
 
 
+def popup_timer(agents, now, linger, deadline, pinned=False):
+    """Return the next monotonic deadline and whether to close this popup."""
+    if pinned or any(a.status == "running" for a in agents):
+        return None, False
+    if deadline is None:
+        deadline = now + linger
+    return deadline, now >= deadline
+
+
+def keeps_open(key):
+    return key in (curses.KEY_ENTER, 10, 13, ord(" "), ord("h"), ord("v"), ord("t"), ord("r"))
+
+
+class PopupInput:
+    """Decode raw popup input across getch calls, including split terminal reports."""
+
+    def __init__(self):
+        self.state = ""
+        self.mouse_bytes = 0
+
+    def feed(self, key):
+        if key in (-1, curses.KEY_RESIZE, curses.KEY_MOUSE):
+            return -1
+        if self.mouse_bytes:
+            self.mouse_bytes -= 1  # X10 button and coordinates can look like commands
+            return -1
+        if key == 27:
+            self.state = "esc"
+            return -1
+        if self.state == "esc":
+            self.state = {ord("["): "csi", ord("O"): "ss3"}.get(key, "")
+            return -1
+        if self.state:
+            if 0x20 <= key <= 0x3f:
+                self.state = "params"
+                return -1
+            if self.state == "csi" and key == ord("M"):
+                self.mouse_bytes = 3
+            self.state = ""
+            return {ord("A"): curses.KEY_UP, ord("B"): curses.KEY_DOWN}.get(key, -1)
+        return key
+
+
 class View:
     def __init__(self, scr, hours, popup, linger, layout=None):
         self.scr = scr
@@ -756,12 +808,12 @@ class View:
         self.hours = hours
         self.popup = popup
         self.linger = linger
-        self.touched = False      # a key was pressed: popup stays open
-        self.idle_since = None
+        self.pinned = False
+        self.deadline = None
         self.sel_key = None
         self.hide_done = False
         self.agents = []
-        self.last_scan = 0
+        self.last_scan = -math.inf
         self.colors()
 
     def colors(self):
@@ -814,27 +866,35 @@ class View:
     def run(self):
         curses.curs_set(0)
         self.scr.timeout(250)
+        if self.popup:
+            # Keep escape sequences intact, even when terminfo knows only a prefix.
+            self.scr.keypad(False)
+            decoder = PopupInput()
         while True:
             now = time.time()
-            if now - self.last_scan >= POLL:
-                self.agents = self.scanner.scan(now)
-                self.last_scan = now
+            tick = time.monotonic()
+            due = self.deadline is not None and tick >= self.deadline
+            if due or tick - self.last_scan >= POLL:
+                # Recheck at expiry in case an agent started between polls.
+                self.agents = self.scanner.scan(now, POPUP_STALE if self.popup else STALE)
+                self.last_scan = tick
                 if self.popup and self.sel_key is None:
                     run = [a for a in self.agents if a.status == "running"]
                     if run:
                         self.sel_key = run[0].key
-            if self.popup and not self.touched:
-                if any(a.status == "running" for a in self.agents):
-                    self.idle_since = None
-                elif self.idle_since is None:
-                    self.idle_since = now
-                elif now - self.idle_since >= self.linger:
+            if self.popup:
+                self.deadline, close = popup_timer(
+                    self.agents, tick, self.linger, self.deadline, self.pinned)
+                if close:
                     return
             self.draw(now)
             k = self.scr.getch()
+            if self.popup:
+                k = decoder.feed(k)
             if k in (-1, curses.KEY_RESIZE, curses.KEY_MOUSE):
-                continue                  # a new window sends a resize: not a key press
-            self.touched = True
+                continue
+            if self.popup and keeps_open(k):
+                self.pinned = True
             vis = self.visible()
             keys = [a.key for a in vis]
             i = keys.index(self.sel_key) if self.sel_key in keys else -1
@@ -854,7 +914,7 @@ class View:
             elif k == ord("h"):
                 self.hide_done = not self.hide_done
             elif k == ord("r"):
-                self.last_scan = 0
+                self.last_scan = -math.inf
 
     def draw(self, now):
         s = self.scr
@@ -885,12 +945,13 @@ class View:
             msg = "No subagents yet. They show up here when Claude Code or Codex starts one."
             self.put(4, 1, msg, self.c["dim"])
 
-        if self.popup and not self.touched and self.idle_since:
-            left = int(self.linger - (now - self.idle_since)) + 1
-            foot = f"all done: closing in {left}s (any key keeps open)"
-        else:
-            foot = (f"q quit  v layout  t theme ({self.theme})  up/down select"
-                    "  h hide done  r rescan")
+        foot = (f"q quit  v layout  t theme ({self.theme})  up/down select"
+                "  h hide done  r rescan")
+        if self.popup and not self.pinned:
+            if self.deadline is not None:
+                left = max(0, math.ceil(self.deadline - time.monotonic()))
+                foot = f"closing in {left}s  q quit"
+            foot = "Space keep open  " + foot
         self.put(h - 1, 1, foot, self.c["dim"])
         s.refresh()
 

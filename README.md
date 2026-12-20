@@ -21,4 +21,15 @@ With compact saved, new GNOME Terminal popups open at 100×12, enough for ten ag
 between the header and footer. Table and cards use 124×26. Below 20 terminal rows,
 cards use a single glyph and one line of task text.
 
+Watcher popups close 30 seconds after the last running agent finishes. Change the
+delay with `agentwatch start --linger N`. Press **Space** or **Enter** to keep a
+popup open. Using `h`, `v`, `t` or `r` also keeps it open. Arrows, `j`/`k`, scrolling
+and focus changes leave the countdown alone. Press `q` to quit a popup. A manually
+opened view stays open.
+
+A new running agent cancels the countdown. Done and stale rows never delay closing.
+When a log has no completion signal, a popup stops waiting after two minutes
+without a log write, then starts the countdown. A long silent tool call can
+therefore outlast its popup. Regular views use ten minutes for stale status.
+
 Reads only local logs (`~/.claude/projects/*/*/subagents/`, `~/.codex/sessions/`). Python 3 stdlib, no dependencies. Tests: `python3 -m unittest`.

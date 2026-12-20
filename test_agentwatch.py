@@ -99,6 +99,82 @@ class Base(unittest.TestCase):
         return log
 
 
+class PopupTests(Base):
+    def test_timer_counts_only_running_agents(self):
+        stale = aw.Agent("claude", "stale")
+        stale.status = "stale"
+        done = aw.Agent("codex", "done")
+        done.status = "done"
+        agents = [stale, done]
+        deadline, close = aw.popup_timer(agents, 0, 30, None)
+        self.assertEqual((deadline, close), (30, False))
+        self.assertEqual(aw.popup_timer([], 29, 30, deadline), (30, False))
+        self.assertEqual(aw.popup_timer(agents, 30, 30, deadline), (30, True))
+        self.assertEqual(aw.popup_timer(agents, 30, 30, deadline, pinned=True), (None, False))
+        self.assertEqual(aw.popup_timer([], 0, 0, None), (0, True))
+
+    def test_new_run_at_expiry_restarts_linger(self):
+        running = aw.Agent("codex", "other")
+        deadline, close = aw.popup_timer([running], 30, 30, 30)
+        self.assertEqual((deadline, close), (None, False))
+        self.assertEqual(aw.popup_timer([], 34, 30, deadline), (64, False))
+
+    def test_only_deliberate_commands_pin(self):
+        for k in [aw.curses.KEY_UP, aw.curses.KEY_DOWN, aw.curses.KEY_RESIZE,
+                  aw.curses.KEY_MOUSE, -1, 27, *b"jkxq"]:
+            self.assertFalse(aw.keeps_open(k), k)
+        for k in [aw.curses.KEY_ENTER, *b" \r\nhvtr"]:
+            self.assertTrue(aw.keeps_open(k), k)
+
+    def test_split_wheel_focus_mouse_and_control_sequences(self):
+        decoder = aw.PopupInput()
+        keys = []
+        for byte in (b"\x1b[A\x1bOB\x1b[I\x1b[O\x1b[<64;3;5M\x1b[M hq"
+                     b"\x1b[?1004h\x1b[1;2t"):
+            decoder.feed(-1)
+            key = decoder.feed(byte)
+            if key != -1:
+                keys.append(key)
+        self.assertEqual(keys, [aw.curses.KEY_UP, aw.curses.KEY_DOWN])
+        self.assertTrue(aw.keeps_open(decoder.feed(ord(" "))))
+
+    def test_view_rechecks_at_expiry_even_with_short_linger(self):
+        screen = mock.Mock()
+        screen.getch.side_effect = [aw.curses.KEY_DOWN, ord("j"), -1]
+        running = aw.Agent("codex", "new")
+        with mock.patch.object(aw.curses, "has_colors", return_value=False), \
+                mock.patch.object(aw.curses, "curs_set"), \
+                mock.patch.object(aw.time, "monotonic", side_effect=[0, 1, 3, 4]):
+            view = aw.View(screen, 6, True, 1, "compact")
+            view.draw = mock.Mock()
+            view.scanner.scan = mock.Mock(side_effect=[[], [running], [], []])
+            view.run()
+        self.assertEqual(view.scanner.scan.call_count, 4)
+        self.assertEqual(view.deadline, 4)
+        self.assertFalse(view.pinned)
+
+    def test_quiet_unfinished_logs_age_out_and_resume(self):
+        log = self.claude_agent()
+        self.codex_agent()
+        sc = self.scanner()
+        later = self.now + aw.POPUP_STALE + 2
+        self.assertEqual([a.status for a in sc.scan(later)], ["running", "running"])
+        agents = sc.scan(later, aw.POPUP_STALE)
+        self.assertEqual([a.status for a in agents], ["stale", "stale"])
+        self.assertEqual(aw.popup_timer(agents, 0, 30, None), (30, False))
+        os.utime(log, (later, later))
+        self.assertEqual(aw.popup_timer(sc.scan(later, aw.POPUP_STALE), 1, 30, 30),
+                         (None, False))
+
+    def test_claude_end_turn_without_finished(self):
+        log = self.claude_agent()
+        write_lines(log, [{"type": "assistant", "message": {"stop_reason": "end_turn"}}], "a")
+        sc = self.scanner()
+        self.assertEqual(sc.scan(self.now)[0].status, "done")
+        write_lines(log, [{"type": "user", "message": {"content": "again"}}], "a")
+        self.assertEqual(sc.scan(self.now)[0].status, "running")
+
+
 class ClaudeTests(Base):
     def test_running_agent(self):
         self.claude_agent()
@@ -180,6 +256,18 @@ class CodexTests(Base):
             {"type": "turn_context", "timestamp": iso(t + 1),
              "payload": {"model": "gpt-6.3", "effort": "high"}},
         ])
+
+    def test_exec_final_answer_abort_and_restart(self):
+        self.codex_session("rollout-exec.jsonl", {"source": "exec", "thread_source": "user"})
+        sc = self.scanner()
+        log = sc.scan(self.now)[0].key
+        for phase, status in [("commentary", "running"), ("final_answer", "done")]:
+            write_lines(log, [{"type": "response_item", "payload": {
+                "type": "message", "role": "assistant", "phase": phase}}], "a")
+            self.assertEqual(sc.scan(self.now)[0].status, status)
+        for event, status in [("task_started", "running"), ("turn_aborted", "done")]:
+            write_lines(log, [{"type": "event_msg", "payload": {"type": event}}], "a")
+            self.assertEqual(sc.scan(self.now)[0].status, status)
 
     def test_exec_session_listed_as_delegated(self):
         self.codex_session("rollout-exec.jsonl", {"source": "exec", "thread_source": "user",
