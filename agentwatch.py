@@ -9,7 +9,8 @@ Data comes only from the logs both tools already write:
   Claude Code: ~/.claude/projects/<project>/<session>/subagents/agent-*.jsonl
                (+ agent-*.meta.json: agentType, description, model, finished)
   Codex:       ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl whose first line
-               (session_meta) has thread_source "subagent"
+               (session_meta) has thread_source "subagent", or source "exec"
+               (a non-interactive `codex exec` run, shown as "delegated")
 
 Commands (normally run through the `agentwatch` wrapper script):
   view [--table|--cards|--compact] [--popup]  the live list (curses)
@@ -135,6 +136,7 @@ class Agent:
         self.key = key            # log file path, unique
         self.kind = ""            # Claude agentType / Codex role
         self.name = ""            # Claude description / Codex nickname
+        self.exec = False         # Codex: a top-level `codex exec` run, not a subagent
         self.task = ""            # Codex agent path; Claude: same as name
         self.model = ""
         self.effort = ""
@@ -297,7 +299,10 @@ class CodexTracker:
         self.a = a = Agent("codex", path)
         spawn = ((meta.get("source") or {}).get("subagent") or {}).get("thread_spawn") or {} \
             if isinstance(meta.get("source"), dict) else {}
-        a.kind = spawn.get("agent_role") or "subagent"
+        a.exec = is_codex_exec(meta)
+        a.kind = "exec" if a.exec else spawn.get("agent_role") or "subagent"
+        if a.exec:
+            meta = dict(meta, agent_nickname="delegated")
         a.name = meta.get("agent_nickname") or spawn.get("agent_nickname") or ""
         a.task = meta.get("agent_path") or spawn.get("agent_path") or ""
         a.depth = spawn.get("depth") or 1
@@ -323,6 +328,8 @@ class CodexTracker:
             if t == "turn_context":
                 a.model = p.get("model") or a.model
                 a.effort = p.get("effort") or p.get("reasoning_effort") or a.effort
+            elif t == "event_msg" and pt == "user_message" and a.exec and not a.task:
+                a.task = one_line(str(p.get("message") or ""))
             elif t == "event_msg" and pt == "task_started":
                 a.finished = False
             elif t == "event_msg" and pt in ("task_complete", "turn_aborted"):
@@ -339,12 +346,29 @@ class CodexTracker:
                 a.ctx_tok = last.get("input_tokens", a.ctx_tok) or a.ctx_tok
             elif t == "response_item" and pt in ("function_call", "custom_tool_call"):
                 a.now = tool_brief(p.get("name", "?"), p.get("arguments") or p.get("input"))
+            elif t == "response_item" and pt == "message" and p.get("role") == "user" \
+                    and a.exec and not a.task:
+                a.task = exec_prompt(p.get("content"))
             elif t == "response_item" and pt == "message" and p.get("role") == "assistant":
                 txt = "\n".join(c.get("text", "") for c in p.get("content") or []
                                 if isinstance(c, dict))
                 if txt.strip():
                     a.last_text = txt
         return a
+
+
+def exec_prompt(content):
+    """The prompt of a `codex exec` run, skipping the AGENTS.md / environment blocks Codex adds."""
+    for c in content or []:
+        txt = (c.get("text") or "").strip() if isinstance(c, dict) else ""
+        if txt and not txt.startswith(("<", "# AGENTS.md instructions")):
+            return one_line(txt)
+    return ""
+
+
+def is_codex_exec(meta):
+    """A top-level `codex exec` run: started by a script or another agent, not typed in a TUI."""
+    return meta.get("source") == "exec" and meta.get("thread_source") != "subagent"
 
 
 def codex_meta(path):
@@ -396,7 +420,7 @@ class Scanner:
             meta = codex_meta(p)
             if meta is None:
                 continue                       # first line still being written
-            if meta.get("thread_source") == "subagent":
+            if meta.get("thread_source") == "subagent" or is_codex_exec(meta):
                 self.trackers[p] = CodexTracker(p, meta)
             else:
                 self.codex_skip.add(p)

@@ -161,6 +161,50 @@ class CodexTests(Base):
         (a,) = self.scanner().scan(self.now)
         self.assertEqual((a.status, a.last_text), ("done", "OK"))
 
+    def codex_session(self, name, meta, prompt="Fix   the\nbug"):
+        day = datetime.fromtimestamp(self.now).strftime("%Y/%m/%d")
+        d = os.path.join(self.codex, "sessions", day)
+        os.makedirs(d, exist_ok=True)
+        t = self.now - 20
+        write_lines(os.path.join(d, name), [
+            {"type": "session_meta", "timestamp": iso(t),
+             "payload": dict({"id": name, "timestamp": iso(t), "cwd": "/x"}, **meta)},
+            {"type": "event_msg", "timestamp": iso(t + 1), "payload": {"type": "task_started"}},
+            {"type": "event_msg", "timestamp": iso(t + 1),
+             "payload": {"type": "user_message", "message": prompt}} if prompt else
+            {"type": "response_item", "timestamp": iso(t + 1), "payload": {
+                "type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "# AGENTS.md instructions for /x\n..."},
+                    {"type": "input_text", "text": "<environment_context>...</environment_context>"},
+                    {"type": "input_text", "text": "Make it\n compact"}]}},
+            {"type": "turn_context", "timestamp": iso(t + 1),
+             "payload": {"model": "gpt-6.3", "effort": "high"}},
+        ])
+
+    def test_exec_session_listed_as_delegated(self):
+        self.codex_session("rollout-exec.jsonl", {"source": "exec", "thread_source": "user",
+                                                  "originator": "codex_exec"})
+        self.codex_session("rollout-tui.jsonl", {"source": "cli", "thread_source": "user"})
+        (a,) = self.scanner().scan(self.now)
+        self.assertTrue(a.exec)
+        self.assertEqual((a.kind, a.name, a.status, a.effort), ("exec", "delegated", "running", "high"))
+        self.assertEqual(a.task, "Fix the bug")
+        self.assertEqual(aw.agent_title(a), "delegated (exec)")
+        self.assertEqual(a.parent, None)
+
+    def test_exec_prompt_from_response_item(self):
+        self.codex_session("rollout-exec.jsonl", {"source": "exec", "thread_source": "user"},
+                           prompt="")
+        (a,) = self.scanner().scan(self.now)
+        self.assertEqual(aw.task_label(a), "delegated Make it compact")
+
+    def test_exec_subagent_stays_subagent(self):
+        self.codex_session("rollout-sub.jsonl", {"source": "exec", "thread_source": "subagent",
+                                                 "agent_nickname": "Ada"})
+        (a,) = self.scanner().scan(self.now)
+        self.assertFalse(a.exec)
+        self.assertEqual((a.kind, a.name, a.task), ("subagent", "Ada", ""))
+
 
 class TreeTests(Base):
     def claude_sub(self, name, spawns=(), spawn_id="", finished=True, t=0):
