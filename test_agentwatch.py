@@ -402,6 +402,47 @@ class ClaudeTests(Base):
 
 
 class CodexTests(Base):
+    def test_review_subagent(self):
+        path = Path(self.codex_agent()).with_name("rollout-review.jsonl")
+        write_lines(path, [{"type": "session_meta", "payload": {
+            "id": "r1", "parent_thread_id": "c1", "thread_source": "subagent",
+            "source": {"subagent": "review"}}}])
+        parent, review = self.scanner().scan(self.now)
+        self.assertEqual(review.kind, "review")
+        self.assertEqual(review.parent, parent.key)
+        self.assertFalse(review.exec)
+
+    def test_subagent_without_spawn_details(self):
+        for source in ("cli", "exec", {}, {"subagent": None}, {"subagent": {}},
+                       {"subagent": {"thread_spawn": "unknown"}}):
+            with self.subTest(source=source):
+                agent = aw.CodexTracker("unused", {
+                    "source": source, "thread_source": "subagent", "parent_thread_id": "p1"
+                }).a
+                self.assertEqual(agent.kind, "subagent")
+                self.assertEqual(agent.session, "p1")
+                self.assertFalse(agent.exec)
+
+    def test_bad_meta_isolated_and_logged_once(self):
+        path = Path(self.codex_agent()).with_name("rollout-bad.jsonl")
+        write_lines(path, [{"type": "session_meta", "payload": ["bad"]}])
+        scanner = self.scanner()
+        with mock.patch.object(aw, "log") as log:
+            for _ in range(2):
+                self.assertEqual([a.thread for a in scanner.scan(self.now)], ["c1"])
+            log.assert_called_once()
+            self.assertIn(str(path), log.call_args.args[0])
+
+    def test_bad_update_isolated_and_logged_once(self):
+        self.claude_agent()
+        write_lines(self.codex_agent(), [{"type": "event_msg", "payload": {
+            "type": "token_count", "info": "bad"}}], "a")
+        scanner = self.scanner()
+        with mock.patch.object(aw, "log") as log:
+            for _ in range(2):
+                self.assertEqual([a.tool for a in scanner.scan(self.now)], ["claude"])
+            log.assert_called_once()
+
     def test_running_subagent_parent_ignored(self):
         self.codex_agent(parent=True)
         (a,) = self.scanner().scan(self.now)

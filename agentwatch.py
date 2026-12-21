@@ -304,10 +304,14 @@ class CodexTracker:
     def __init__(self, path, meta):
         self.tail = Tail(path)
         self.a = a = Agent("codex", path)
-        spawn = ((meta.get("source") or {}).get("subagent") or {}).get("thread_spawn") or {} \
-            if isinstance(meta.get("source"), dict) else {}
+        source = meta.get("source")
+        subagent = source.get("subagent") if isinstance(source, dict) else None
+        spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
+        if not isinstance(spawn, dict):
+            spawn = {}
+        role = subagent if isinstance(subagent, str) else spawn.get("agent_role")
         a.exec = is_codex_exec(meta)
-        a.kind = "exec" if a.exec else spawn.get("agent_role") or "subagent"
+        a.kind = "exec" if a.exec else (role or "subagent")
         if a.exec:
             meta = dict(meta, agent_nickname="delegated")
         a.name = meta.get("agent_nickname") or spawn.get("agent_nickname") or ""
@@ -377,7 +381,8 @@ def exec_prompt(content):
 
 def is_codex_exec(meta):
     """A top-level `codex exec` run: started by a script or another agent, not typed in a TUI."""
-    return meta.get("source") == "exec" and meta.get("thread_source") != "subagent"
+    return (isinstance(meta, dict) and meta.get("source") == "exec"
+            and meta.get("thread_source") != "subagent")
 
 
 def codex_meta(path):
@@ -389,11 +394,15 @@ def codex_meta(path):
         return None
     if not line.endswith(b"\n"):
         return None
-    try:
-        d = json.loads(line)
-    except ValueError:
+    d = json.loads(line)
+    if not isinstance(d, dict):
+        raise ValueError("expected a rollout record")
+    if d.get("type") != "session_meta":
         return {}
-    return d.get("payload") or {} if d.get("type") == "session_meta" else {}
+    meta = d.get("payload")
+    if not isinstance(meta, dict):
+        raise ValueError("expected a session_meta object")
+    return meta
 
 
 # ---------------------------------------------------------------- scanning
@@ -485,6 +494,12 @@ class Scanner:
         self.sessions = []
         self.trackers = {}
         self.codex_skip = set()
+        self.reported_errors = set()
+
+    def report_error(self, path, error):
+        if path not in self.reported_errors:
+            self.reported_errors.add(path)
+            log(f"Skipping {path}: {error!r}")
 
     def scan(self, now=None, stale_after=STALE):
         now = now or time.time()
@@ -498,7 +513,10 @@ class Scanner:
                         continue
                 except OSError:
                     continue
-                self.trackers[p] = ClaudeTracker(p)
+                try:
+                    self.trackers[p] = ClaudeTracker(p)
+                except Exception as error:
+                    self.report_error(p, error)
         for p in self.codex_files(now):
             if p in self.trackers or p in self.codex_skip:
                 continue
@@ -508,22 +526,33 @@ class Scanner:
                     continue
             except OSError:
                 continue
-            meta = codex_meta(p)
-            if meta is None:
-                continue                       # first line still being written
-            if meta.get("thread_source") == "subagent" or is_codex_exec(meta):
-                self.trackers[p] = CodexTracker(p, meta)
-            else:
-                self.codex_skip.add(p)
+            try:
+                meta = codex_meta(p)
+                if meta is None:
+                    continue                       # first line still being written
+                if meta.get("thread_source") == "subagent" or is_codex_exec(meta):
+                    self.trackers[p] = CodexTracker(p, meta)
+                else:
+                    self.codex_skip.add(p)
+            except Exception as error:
+                self.report_error(p, error)
         agents = []
         for p, tr in list(self.trackers.items()):
             if not os.path.exists(p):
                 del self.trackers[p]
                 continue
-            a = tr.update()
-            a.settle(now, stale_after)
-            if now - max(a.last or 0, a.mtime) <= self.keep:
-                agents.append(a)
+            try:
+                a = tr.update()
+                a.settle(now, stale_after)
+                # Tree construction indexes these fields across all files.
+                if not all(isinstance(key, str) for key in
+                           (a.thread, a.session, a.parent_id, a.spawn_id)):
+                    raise ValueError("invalid agent or parent identifier")
+                if now - max(a.last or 0, a.mtime) <= self.keep:
+                    agents.append(a)
+            except Exception as error:
+                self.report_error(p, error)
+                del self.trackers[p]  # Retry from a clean state next scan.
         return tree_order(agents)
 
     def empty_message(self):
