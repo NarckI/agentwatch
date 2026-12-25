@@ -490,22 +490,54 @@ class CodexTests(Base):
             write_lines(log, [{"type": "event_msg", "payload": {"type": event}}], "a")
             self.assertEqual(sc.scan(self.now)[0].status, status)
 
-    def test_exec_session_listed_as_delegated(self):
+    def test_exec_session_named_after_prompt(self):
         self.codex_session("rollout-exec.jsonl", {"source": "exec", "thread_source": "user",
                                                   "originator": "codex_exec"})
         self.codex_session("rollout-tui.jsonl", {"source": "cli", "thread_source": "user"})
         (a,) = self.scanner().scan(self.now)
         self.assertTrue(a.exec)
-        self.assertEqual((a.kind, a.name, a.status, a.effort), ("exec", "delegated", "running", "high"))
+        self.assertEqual((a.kind, a.name, a.status, a.effort), ("exec", "Fix bug", "running", "high"))
         self.assertEqual(a.task, "Fix the bug")
-        self.assertEqual(aw.agent_title(a), "delegated (exec)")
+        self.assertEqual(aw.agent_title(a), "Fix bug (exec)")
         self.assertEqual(a.parent, None)
 
     def test_exec_prompt_from_response_item(self):
         self.codex_session("rollout-exec.jsonl", {"source": "exec", "thread_source": "user"},
                            prompt="")
         (a,) = self.scanner().scan(self.now)
-        self.assertEqual(aw.task_label(a), "delegated Make it compact")
+        self.assertEqual((a.name, aw.task_label(a)), ("Make it compact", "Make it compact"))
+
+    def test_exec_without_prompt_keeps_fallback_name(self):
+        self.codex_session("rollout-exec.jsonl", {"source": "exec", "thread_source": "user"},
+                           prompt=" ")
+        (a,) = self.scanner().scan(self.now)
+        self.assertEqual((a.name, aw.task_label(a)), ("delegated", "delegated"))
+
+    def test_exec_name(self):
+        audit = "Read-only audit. Do NOT edit files.\nApp: shop, a demo.\nScope: {}, docs.\nLook for bugs."
+        for prompt, name in [
+            (audit.format("server.py"), "Audit server.py"),
+            (audit.format("public/app.js"), "Audit public/app.js"),
+            ("You are a recipe parser. Convert the raw recipe below into JSON.", "Convert raw recipe below"),
+            ("Read NOTES.md first.\n\nTask: make the search box remember filters.", "Make search box remember filters"),
+            ("# Task: refresh the `index` page\n\n## Scope (strict)\n- only that", "Refresh index page"),
+            ("Fix a crash in the parser (this repo). Read README first.", "Fix crash in parser"),
+            ("Run ./tool (a small script)", "Run ./tool"),
+            ("Look at examples/01-a-long-folder-name/ first", "Look at examples/01-a-long-fold…"),
+            ("Fix the search box\nthat forgets filters.\nBe quick", "Fix search box that forgets"),
+            ("Read the README", "Read README"),
+            ("Hi!", "Hi"),
+            ("x" * 80, "X" + "x" * 30 + "…"),
+            ("", "delegated"), ("--- ...", "delegated"),
+        ]:
+            with self.subTest(prompt=prompt[:40]):
+                self.assertEqual(aw.exec_name(prompt), name)
+
+    def test_exec_label_shows_name_and_differing_task(self):
+        self.codex_session("rollout-exec.jsonl", {"source": "exec", "thread_source": "user"},
+                           prompt="You are careful. Sort the files.")
+        (a,) = self.scanner().scan(self.now)
+        self.assertEqual(aw.task_label(a), "Sort files: You are careful. Sort the files.")
 
     def test_exec_subagent_stays_subagent(self):
         self.codex_session("rollout-sub.jsonl", {"source": "exec", "thread_source": "subagent",

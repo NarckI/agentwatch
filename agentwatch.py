@@ -10,7 +10,7 @@ Data comes only from the logs both tools already write:
                (+ agent-*.meta.json: agentType, description, model, finished)
   Codex:       ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl whose first line
                (session_meta) has thread_source "subagent", or source "exec"
-               (a non-interactive `codex exec` run, shown as "delegated")
+               (a non-interactive `codex exec` run, named after its prompt)
 
 Commands (normally run through the `agentwatch` wrapper script):
   view [--table|--cards|--compact] [--popup]  the live list (curses)
@@ -25,6 +25,7 @@ import json
 import locale
 import math
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -137,7 +138,7 @@ class Agent:
         self.tool = tool          # "claude" or "codex"
         self.key = key            # log file path, unique
         self.kind = ""            # Claude agentType / Codex role
-        self.name = ""            # Claude description / Codex nickname
+        self.name = ""            # Claude description / Codex nickname / exec: from the prompt
         self.exec = False         # Codex: a top-level `codex exec` run, not a subagent
         self.task = ""            # Codex agent path; Claude: same as name
         self.model = ""
@@ -313,7 +314,7 @@ class CodexTracker:
         a.exec = is_codex_exec(meta)
         a.kind = "exec" if a.exec else (role or "subagent")
         if a.exec:
-            meta = dict(meta, agent_nickname="delegated")
+            meta = dict(meta, agent_nickname=EXEC_NAME)   # until the prompt is logged
         a.name = meta.get("agent_nickname") or spawn.get("agent_nickname") or ""
         a.task = meta.get("agent_path") or spawn.get("agent_path") or ""
         a.depth = spawn.get("depth") or 1
@@ -340,7 +341,7 @@ class CodexTracker:
                 a.model = p.get("model") or a.model
                 a.effort = p.get("effort") or p.get("reasoning_effort") or a.effort
             elif t == "event_msg" and pt == "user_message" and a.exec and not a.task:
-                a.task = one_line(str(p.get("message") or ""))
+                self.set_prompt(str(p.get("message") or ""))
             elif t == "event_msg" and pt == "task_started":
                 a.finished = False
             elif t == "event_msg" and pt in ("task_complete", "turn_aborted"):
@@ -359,7 +360,7 @@ class CodexTracker:
                 a.now = tool_brief(p.get("name", "?"), p.get("arguments") or p.get("input"))
             elif t == "response_item" and pt == "message" and p.get("role") == "user" \
                     and a.exec and not a.task:
-                a.task = exec_prompt(p.get("content"))
+                self.set_prompt(exec_prompt(p.get("content")))
             elif t == "response_item" and pt == "message" and p.get("role") == "assistant":
                 txt = "\n".join(c.get("text", "") for c in p.get("content") or []
                                 if isinstance(c, dict))
@@ -369,13 +370,53 @@ class CodexTracker:
                     a.last_text = txt
         return a
 
+    def set_prompt(self, text):
+        self.a.task = one_line(text)
+        self.a.name = exec_name(text)
+
+
+EXEC_NAME = "delegated"           # a `codex exec` run whose prompt gives no name
+NAME_LEN = 32
+# Opening sentences that set the scene instead of saying what to do.
+PREAMBLE = re.compile(r"(you are|you may|hi|hello|read|first|work in|working|project:|app:|use|do not"
+                      r"|don't|never|keep|today|treat|follow)(?![\w-])", re.I)
+ARTICLES = {"a", "an", "the"}
+DANGLING = {"and", "or", "of", "in", "on", "to", "for", "with", "from", "by", "at", "as", "into",
+            "is", "are", "so", "only", "just", "this", "that", "these", "your", "more", "+", "-", "&"}
+
+
+def exec_name(prompt):
+    """A short name for a `codex exec` run, taken from what its prompt asks for."""
+    text = re.sub(r"(?m)^[\s#>*-]+", "", prompt)
+    text = re.sub(r"\*\*|[`\"“”]", "", text)
+    text = re.sub(r"\n(?=[a-z])", " ", text)      # a hard-wrapped sentence, not a new line
+    label = re.search(r"(?mi)^(?:task|bug|goal|brief|follow-up):\s*(\S.*)", text)
+    parts = [x.strip() for x in re.split(r"\n+|(?<=[.!?;])\s+|\s+[—–]\s+", label[1] if label else text)]
+    parts = [x for x in parts if re.search(r"\w", x)]
+    if not parts:
+        return EXEC_NAME
+    first = next((x for x in parts if not PREAMBLE.match(x)), parts[0])
+    first = re.sub(r"(?i)^read-only\s+", "", first)
+    first = re.sub(r"\s*\([^)]*\)?", "", first).strip() or first      # asides
+    words = [w for w in first.split() if w.lower() not in ARTICLES]
+    # Parallel runs often share an opening and differ only in their scope
+    scope = None if label else re.search(r"(?i)\bscope:\s*([^\s,;()]+)", text)
+    words = words[:2] + [scope[1]] if scope else words[:5]
+    words = [w for w in (w.rstrip(".,:;!?'()").lstrip("'(") for w in words) if w]
+    keep = 3 if len(words) > 2 and words[1].lower() in DANGLING else 2    # "Look at <long path>"
+    while len(words) > keep and len(" ".join(words)) > NAME_LEN \
+            or len(words) > 1 and words[-1].lower() in DANGLING | ARTICLES:
+        words.pop()
+    name = " ".join(words)
+    return one_line(name[:1].upper() + name[1:], NAME_LEN) or EXEC_NAME
+
 
 def exec_prompt(content):
     """The prompt of a `codex exec` run, skipping the AGENTS.md / environment blocks Codex adds."""
     for c in content or []:
         txt = (c.get("text") or "").strip() if isinstance(c, dict) else ""
         if txt and not txt.startswith(("<", "# AGENTS.md instructions")):
-            return one_line(txt)
+            return txt
     return ""
 
 
@@ -652,6 +693,9 @@ def row_cells(a, now):
 
 
 def task_label(a):
+    if a.exec and a.task and a.name != EXEC_NAME:
+        same = a.task.lower().startswith(a.name.lower())
+        return a.task if same else f"{a.name}: {a.task}"
     if a.tool == "codex":
         return " ".join(x for x in (a.name, a.task) if x)
     return a.name or one_line(a.prompt, 80)

@@ -1,6 +1,6 @@
 # agentwatch
 
-A live terminal list of the subagents that Claude Code and Codex start: which tool, agent type/name, model, reasoning effort, running or done, time, tokens, what it is doing now and its task. A small background watcher opens a terminal with the list whenever a new subagent starts. Top-level `codex exec` runs (Codex started from a script or by another agent) are listed too, as `delegated`.
+A live terminal list of the subagents that Claude Code and Codex start: which tool, agent type/name, model, reasoning effort, running or done, time, tokens, what it is doing now and its task. A small background watcher opens a terminal with the list whenever a new subagent starts. Top-level `codex exec` runs (Codex started from a script or by another agent) are listed too, named after what their prompt asks for (`delegated` if it doesn't say).
 
 **No setup needed.** On Linux with Bash and Python 3, run `./agentwatch` from
 the clone. No hooks, settings edits, API keys or extra Python packages are needed.
